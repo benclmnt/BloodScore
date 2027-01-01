@@ -1,0 +1,166 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+/// The factor by which an action on a passage changes the length of its notes.
+pub fn speed_of(code: str) -> Option<ms_score.Fraction> {
+    match code {
+        "half-duration" => .Some(ms_score.Fraction { num: 1, den: 2 })
+        "double-duration" => .Some(ms_score.Fraction { num: 2, den: 1 })
+        _ => .None
+    }
+}
+
+/// A passage at another speed. Everything in it keeps its place among the notes.
+priv struct Passage {
+    from: ms_score.Fraction
+    to: ms_score.Fraction
+    by: ms_score.Fraction
+    // A clef for another instrument stays with that.
+    change: Set<(u32, u16, u64)> = Set.new()
+    bar_ends: Vec<(u32, ms_score.Fraction)> = []
+    last: Set<(u32, u16, i32, u64)> = Set.new()
+    // The voices that have something in the passage, and the last attack in each. Others take no time from what follows.
+    voices: Map<(u32, u16), ms_score.Fraction> = Map.new()
+}
+
+priv fn Passage.at(p: Passage, tick: ms_score.Fraction) -> ms_score.Fraction { p.from.add(tick.sub(p.from).mul(p.by)).reduced() }
+
+// What starts right after the passage isn't part of it.
+priv fn Passage.start(p: Passage, tick: ms_score.Fraction) -> ms_score.Fraction {
+    if tick > p.from && tick < p.to { p.at(tick) } else { tick }
+}
+
+// A length of time that ends with the passage goes on doing so.
+priv fn Passage.stop(p: Passage, tick: ms_score.Fraction) -> ms_score.Fraction {
+    if tick > p.from && tick <= p.to { p.at(tick) } else { tick }
+}
+
+// Whether both ends of a line are at notes, which may be in other voices.
+priv fn Content.joins_notes(r: Content) -> bool { r.kind is .Tie | .TremoloTwochord | .HammerOnPullOffText | .Glissando | .Noteline | .GuitarBend || r.kind.is_slur() }
+
+// Where a row must be at the new speed. `None` for what led on from the
+// last note of the passage, which no longer reaches the same next one,
+// and for a tremolo that a bar line comes to part.
+priv fn Contract.at_speed(c: Contract, p: Passage, r: Content) -> Option<Content> {
+    if r.system && !r.kind.is_spanner() || r.frame || structural(r) || r.kind is .Measure | .BarLine | .Keysig | .Timesig | .Volta | .Spacer | .StafftypeChange | .LayoutBreak { return .Some(r) }
+    let end = r.at.add(r.length)
+    let inside = c.includes(Content { at: p.from, ..r })
+    if r.joins_notes() {
+        let far = if r.kind is .TremoloTwochord { inside } else { c.includes(Content { at: p.from, track: r.track2, ..r }) }
+        let at = if inside { p.start(r.at) } else { r.at }
+        if r.kind is .Tie && inside && p.takes(r, r.at) {
+            if end <= p.limit() { return .None }
+            at = p.limit()
+        }
+        let last = if far { p.start(end) } else { end }
+        if r.kind is .Tie && inside && r.at >= p.from && r.at < p.to && end >= p.to && (p.by < ONE || p.takes(Content { track: r.track2, ..r }, end)) { return .None }
+        if r.kind is .TremoloTwochord && p.parted(r.score, at, last) { return .None }
+        return .Some(Content { at, length: last.sub(at), ..r })
+    }
+    if !inside { return .Some(r) }
+    if (jumps_on(r) || p.by < ONE && r.kind is .LaissezVib) && p.last.contains((r.score, r.track, r.pitch, meter_word(r.at.reduced()))) { return .None }
+    // Clefs and breaths go on standing behind the same note. Other marks at the end of a bar are on its bar line.
+    if r.end_bar {
+        if !(r.kind is .Clef | .Breath) || r.kind is .Clef && p.change.contains((r.score, r.track, meter_word(r.at.reduced()))) { return .Some(r) }
+        let at = p.stop(r.at)
+        return .Some(Content { at, end_bar: p.bar_ends.contains((r.score, at)), ..r })
+    }
+    let at = p.start(r.at)
+    if r.kind is .Clef | .Breath && at != r.at { return .Some(Content { at, end_bar: p.bar_ends.contains((r.score, at)), ..r }) }
+    // Of a note that a longer passage covers the start of, the rest is left.
+    if r.kind is .Note && p.takes(r, r.at) { return if end > p.limit() { .Some(Content { at: p.limit(), length: end.sub(p.limit()), ..r }) } else { .None } }
+    if r.grace != 0 || r.cue { return .Some(Content { at, ..r }) }
+    if r.length.num <= 0 || r.length == ms_score.OWN_CHORD { return .Some(Content { at, ..r }) }
+    // A syllable is held to the start of its last chord.
+    if r.kind is .Lyrics {
+        let last = if r.at < p.to && p.takes(r, end) { p.start(p.voices.lookup((r.score, r.track)) ?? r.at) } else { p.start(end) }
+        return .Some(Content { at, length: last.sub(at).max(ms_score.FRACTION_ZERO), ..r })
+    }
+    if r.kind is .Note {
+        // One held into the passage stops on the same beat of it, if its voice goes on there. One held over its end stops there.
+        if r.at < p.from && !p.voices.contains((r.score, r.track)) { return .Some(r) }
+        if r.at < p.to && end > p.to { end = p.to }
+    }
+    if r.kind.is_spanner() {
+        // A line goes up to the notes that are left. A pedal can go on into the passage.
+        if p.takes(r, r.at) { return .Some(r) }
+        end = if p.takes(r, end) && end > p.to { if r.kind is .Pedal { end } else { p.limit() } } else { p.stop(end) }
+        return .Some(Content { at, length: end.sub(at), ..r })
+    }
+    .Some(Content { at, length: p.stop(end).sub(at), ..r })
+}
+
+/// Checks that a passage has the same music and marks at another speed, and that nothing else changed.
+fn check_speed(before: [Content], after: [Content], c: Contract, by: ms_score.Fraction) -> Vec<Violation> {
+    let p = Passage { from: c.from, to: c.to, by }
+    for r in before {
+        let end = r.at.add(r.length)
+        if r.instrument_change { p.change.insert((r.score, r.track, meter_word(r.at.reduced()))) }
+        if (r.kind is .Chord || r.kind is .Rest && !r.gap || r.kind is .MeasureRepeat && !r.repeat) && !r.cue && r.at >= p.from && r.at < p.to {
+            let attack = if r.kind is .Chord { r.at } else { p.from }
+            p.voices.insert((r.score, r.track), attack.max(p.voices.lookup((r.score, r.track)) ?? p.from))
+        }
+        if r.kind is .Note && r.grace == 0 && r.at < p.to && end >= p.to { p.last.insert((r.score, r.track, r.pitch, meter_word(r.at.reduced()))) }
+    }
+    for r in after { if r.kind is .Measure { p.bar_ends.push((r.score, r.at.add(r.length))) } }
+    let expected = Vec.with_capacity<Content>(before.len())
+    for r in before { if c.at_speed(p, r) is .Some(x) { expected.push(x) } }
+    expected.sort()
+    let whole = sounding_rows(expected)
+    compare_rows(whole, sounding_rows(after), c).filter { v => !c.rewritten(p, v.row) && (by <= ONE || !c.overwritten(p, before, whole, after, v)) }
+}
+
+/// The time after a longer passage that it takes from its voices, in which what was written is gone.
+priv fn Passage.takes(p: Passage, r: Content, tick: ms_score.Fraction) -> bool {
+    tick >= p.to && tick < p.limit() && p.voices.contains((r.score, r.track))
+}
+
+priv fn Passage.limit(p: Passage) -> ms_score.Fraction { p.at(p.to) }
+
+priv fn Passage.parted(p: Passage, score: u32, first: ms_score.Fraction, last: ms_score.Fraction) -> bool {
+    p.bar_ends.any { x => x.0 == score && x.1 > first && x.1 <= last }
+}
+
+// Notes are compared as they sound, whatever they and the silence
+// between them are written as, in the voices that changed and in bars
+// added for them.
+priv fn Contract.rewritten(c: Contract, p: Passage, r: Content) -> bool {
+    (r.kind.is_chord_rest() && !(r.kind is .MeasureRepeat) || r.kind is .Tuplet) && (c.includes(r) || r.at >= p.to)
+}
+
+// Whether a difference comes from the notes that a longer passage takes
+// the place of, or from the bars added where the score was too short.
+priv fn Contract.overwritten(c: Contract, p: Passage, before: [Content], whole: [Content], after: [Content], v: Violation) -> bool {
+    let r = v.row
+    let (old_end, limit) = (score_end(before), p.limit())
+    if r.kind is .BarLine && limit > old_end { return if v.added { r.at == score_end(after) } else { r.at == old_end } }
+    if v.added && r.at >= old_end && r.kind is .Measure { return true }
+    // A repeat of several bars ends with the one that is overwritten.
+    if r.kind is .MeasureRepeat { return !v.added && r.at >= p.to && before.any({ x => x.kind is .MeasureRepeat && x.score == r.score && x.track == r.track && p.takes(x, x.at) }) }
+    // The boards of a legend are those of the chord names that are left.
+    if !v.added && r.frame && r.legend_name != 0 {
+        return before.any({ x => x.score == r.score && !x.frame && x.legend_name == r.legend_name && p.takes(x, x.at) && c.includes(x) })
+    }
+    if r.system || r.frame || structural(r) || r.kind is .Measure | .Keysig | .Timesig | .BarLine | .Note { return false }
+    let was = !v.added && before.any({ x => x == r })
+    // Only one sign can stand in one place.
+    if r.kind is .Clef | .Breath { return !v.added && c.includes(r) && (r.at == limit && has_at(after, r, r.at, r.kind) || was && r.kind is .Breath && r.at > p.to && r.at <= limit) }
+    if p.takes(r, r.at) && c.includes(r) && (was || r.auto_sign) { return true }
+    if r.kind is .Lyrics {
+        // It can be held to any of the tied parts of the last note.
+        let last = p.start(p.voices.lookup((r.score, r.track)) ?? p.from)
+        let held = [x for x in if v.added { whole } else { after } if x.kind is .Lyrics && x == (Content { length: x.length, ..r })]
+        if r.at < limit && held.any({ x => [x.at.add(x.length), r.at.add(r.length)].all({ end => end >= last && end < limit }) }) { return true }
+        // The dash of a syllable goes with the rest of the word.
+        return r.at < limit && c.includes(r) && before.any({ x => x.kind is .Lyrics && x.score == r.score && x.track == r.track && x.verse == r.verse && p.takes(x, x.at) }) &&
+            (if v.added { whole } else { after }).any({ x => x.syllabic != r.syllabic && x == (Content { syllabic: x.syllabic, ..r }) })
+    }
+    let end = r.at.add(r.length)
+    let far = Content { at: p.from, track: r.track2, ..r }
+    if !v.added { return r.joins_notes() && c.includes(far) && p.takes(far, end) }
+    // A line or slur goes on from or up to the nearest note that is left.
+    if !(r.kind.is_spanner()) { return false }
+    let slur = r.kind is .Slur
+    before.any({ x => x.kind == r.kind && x.score == r.score && x.value == r.value && (c.includes(x) && p.takes(x, x.at) && (slur || r.at == limit && x.at.add(x.length) == end) ||
+        slur && c.includes(Content { track: x.track2, ..x }) && p.takes(Content { track: x.track2, ..x }, x.at.add(x.length))) })
+}
