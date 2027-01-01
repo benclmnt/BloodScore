@@ -1,0 +1,220 @@
+// SPDX-License-Identifier: MIT
+namespace ms_edit
+
+/// How a new meter moves the music. Each stretch up to the next meter, frame or section fills up its last bar, which takes
+/// everything after it along.
+priv struct Regrid {
+    /// Where the stretches ended, and how much later all that follows is now.
+    stops: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
+    /// The new bars, in order.
+    bars: Vec<(ms_score.Fraction, ms_score.Fraction)> = []
+    /// Links that signs without one got.
+    linked: Set<u32> = Set.new()
+    /// The keys among them that were only told on another staff with the same music.
+    stated: Vec<Content> = []
+}
+
+priv fn regrid(before: [Content], after: [Content]) -> Regrid {
+    let g = Regrid {}
+    for r in after { if r.score == 0 && r.kind is .Measure { g.bars.push((r.at, r.at.add(r.length))) } }
+    g.bars.sort()
+    let ends: Map<u64, ms_score.Fraction> = Map.new()
+    for r in before { if r.score == 0 && r.kind is .Measure { ends.insert(meter_word(r.at.reduced()), r.at.add(r.length)) } }
+    let stops: Vec<ms_score.Fraction> = [score_end(before)]
+    for r in before {
+        if r.score != 0 { continue }
+        if r.kind is .Timesig || r.kind.is_box() { stops.push(r.at) }
+        if r.section_end() && ends.lookup(meter_word(r.at.reduced())) is .Some(end) { stops.push(end) }
+    }
+    stops.sort()
+    let fill = ms_score.FRACTION_ZERO
+    for stop in stops {
+        if stop.num <= 0 || !g.stops.is_empty() && g.stops[g.stops.len() - 1].0 == stop { continue }
+        let was = stop.add(fill)
+        for (_, end) in g.bars { if end >= was { fill = end.sub(stop); break } }
+        g.stops.push((stop, fill))
+    }
+    g
+}
+
+priv fn Content.section_end(r: Content) -> bool { r.kind is .LayoutBreak && r.value == ms_score.LayoutBreakType.Section.index() }
+
+/// Where something that starts at `tick` is now.
+priv fn Regrid.start(g: Regrid, tick: ms_score.Fraction) -> ms_score.Fraction {
+    let fill = ms_score.FRACTION_ZERO
+    for (stop, x) in g.stops { if stop <= tick { fill = x } }
+    tick.add(fill).reduced()
+}
+
+/// Where something that ends at `tick`, and not at what follows, is now.
+priv fn Regrid.stop(g: Regrid, tick: ms_score.Fraction) -> ms_score.Fraction {
+    let fill = ms_score.FRACTION_ZERO
+    for (stop, x) in g.stops { if stop < tick { fill = x } }
+    tick.add(fill).reduced()
+}
+
+/// The start of the new bar that `tick` falls in.
+priv fn Regrid.bar(g: Regrid, tick: ms_score.Fraction) -> ms_score.Fraction {
+    for (at, end) in g.bars { if at <= tick && tick < end { return at } }
+    tick
+}
+
+priv fn Regrid.parts(g: Regrid, from: ms_score.Fraction, to: ms_score.Fraction) -> bool { g.bars.any { x => x.1 > from && x.1 < to } }
+
+priv fn Regrid.has_edge(g: Regrid, tick: ms_score.Fraction) -> bool { g.bars.any { x => x.1 == tick } }
+
+/// Repeats are compared by where they start and end. The bars themselves are new.
+priv fn repeat_edges(rows: [Content]) -> Vec<Content> {
+    let out = Vec.with_capacity<Content>(rows.len())
+    for r in rows {
+        if !(r.kind is .Measure) { out.push(r); continue }
+        let edge = Content { length: ms_score.FRACTION_ZERO, meter: ms_score.FRACTION_ZERO, ..r }
+        if r.value & 1 != 0 { out.push(Content { value: 1, ..edge }) }
+        // The count goes with the end.
+        if r.value & 2 != 0 { out.push(Content { at: r.at.add(r.length), value: (r.value ^ meter_bits(r.meter)) >> 3, end_bar: true, ..edge }) }
+    }
+    out
+}
+
+/// The bar of a row that stands for a whole bar, as it was.
+priv fn old_bar(r: Content, before: [Content]) -> ms_score.Fraction {
+    for i in at_position(before, r.score, r.at)..before.len() {
+        let x = before[i]
+        if x.score != r.score || x.at != r.at { break }
+        if x.kind is .Measure { return x.length }
+    }
+    ms_score.FRACTION_ZERO
+}
+
+/// Where a row must be under the new meter. `None` for what a bar line comes to part.
+priv fn Regrid.place(g: Regrid, r: Content, before: [Content], after: [Content]) -> Option<Content> {
+    if structural(r) { return .Some(r) }
+    if r.closes_bar() { return rebarred(r, g, before, after) }
+    let end = r.at.add(r.length)
+    let at = g.start(r.at)
+    if r.kind is .Keysig | .RehearsalMark | .StafftypeChange { return .Some(Content { at: g.bar(at), ..r }) }
+    // It keeps its distance in the middle of its bar.
+    if r.kind is .Spacer {
+        let middle = g.stop(r.at.add(old_bar(r, before).div_int(2)))
+        for (from, to) in g.bars { if from < middle && middle <= to { return .Some(Content { at: from, ..r }) } }
+    }
+    // A later part of a tied note doesn't say it again when they are one. Signs that follow from the bar lines come and go.
+    if r.kind is .Accidental && r.auto_sign { return .None }
+    if r.kind is .Accidental && r.grace == 0 && !r.cue && !has_at(after, r, at, .Chord) { return .None }
+    // These stay behind the last note, before the rests that fill up the bar.
+    if r.kind is .Clef | .Breath || r.mark_anchor is .PreviousBar {
+        if r.end_bar || !(r.kind is .Clef | .Breath) { at = g.stop(r.at) }
+        let edge = at.num > 0 && g.has_edge(at)
+        if r.kind is .Clef | .Breath {
+            // At a repeat the side follows from the style, as for inserted bars.
+            let across = Content { at, end_bar: !edge, ..r }
+            return .Some(if edge && has_row(after, across) { across } else { Content { at, end_bar: edge, ..r } })
+        }
+        return .Some(if edge { Content { at, ..r } } else { Content { at, end_bar: false, mark_anchor: .Beat, ..r } })
+    }
+    if r.kind is .TremoloTwochord && g.parts(at, at.add(r.length).add(r.length)) { return .None }
+    // One that bar lines divide is several now. Its notes are compared by themselves.
+    if r.kind is .Tuplet && g.parts(at, g.stop(end)) { return .None }
+    if r.length.num <= 0 || r.length == ms_score.OWN_CHORD {
+        // What a note leads on to comes after the last part of it.
+        if r.kind is .LaissezVib | .GuitarBendHold || jumps_on(r) { at = g.last_part(r, at, after) }
+        return .Some(Content { at, ..r })
+    }
+    if r.joins_notes() {
+        let to = g.start(end)
+        let late = g.last_part(r, at, after)
+        let last = Content { at: late, length: to.sub(late), ..r }
+        if (note_connector(r.kind) || r.kind is .Tie && r.track != r.track2) && has_row(after, last) { return .Some(last) }
+        if r.kind is .Tie && late != at && has_row(after, Content { pitch: -1, ..last }) { return .Some(Content { pitch: -1, ..last }) }
+        // One that led on past other notes starts where the parts of its note do when they are one again.
+        let attack = attack_at(r, at, after)
+        let first = Content { at: attack, length: to.sub(attack), pitch: -1, ..r }
+        // So does one with the rests between its notes that fill up a bar.
+        let apart = attack != at || to != g.stop(end)
+        return .Some(if r.kind is .Tie && apart && has_row(after, first) { first } else { Content { at, length: to.sub(at), ..r } })
+    }
+    // A syllable is held to the start of its last chord, which can be one with those before it now.
+    if r.kind is .Lyrics {
+        let last = attack_at(r, g.start(end), after)
+        return .Some(Content { at, length: last.sub(at).max(ms_score.FRACTION_ZERO), ..r })
+    }
+    let short = Content { at, length: g.stop(end).sub(at), ..r }
+    // A line up to the end of a stretch can also go on to what follows.
+    let long = Content { at, length: g.start(end).sub(at), ..r }
+    if r.kind.is_spanner() && !has_row(after, short) && has_row(after, long) { return .Some(long) }
+    .Some(short)
+}
+
+/// Where the chord begins that sounds at `at` in the voice of a row.
+priv fn attack_at(r: Content, at: ms_score.Fraction, after: [Content]) -> ms_score.Fraction {
+    if has_at(after, r, at, .Chord) { return at }
+    for x in after {
+        if x.kind is .Chord && x.score == r.score && x.track == r.track && !x.cue && x.at <= at && x.at.add(x.length) > at { return x.at }
+    }
+    at
+}
+
+/// Where the last of the tied parts begins that bar lines make of a note at `at`.
+priv fn Regrid.last_part(g: Regrid, r: Content, at: ms_score.Fraction, after: [Content]) -> ms_score.Fraction {
+    let last = attack_at(r, at, after)
+    for (_, edge) in g.bars {
+        if edge <= at { continue }
+        let tied = after.any { x => x.kind is .Tie && x.score == r.score && x.track == r.track && x.at == last && x.at.add(x.length) == edge }
+        if !tied { break }
+        last = edge
+    }
+    last
+}
+
+/// Where a break, jump or marker must be after a new meter: where it was if it is still there, else with the bar that its old
+/// bar line falls in. `None` for a break that another one from a different bar makes needless.
+priv fn rebarred(r: Content, g: Regrid, before: [Content], after: [Content]) -> Option<Content> {
+    let first = g.start(r.at)
+    let close = g.start(r.at.add(old_bar(r, before)))
+    let there = [x for x in after if x.score == r.score && x.kind == r.kind && x.value == r.value]
+    if there.any({ x => x.at == first }) { return .Some(Content { at: first, ..r }) }
+    for (at, end) in g.bars {
+        if at >= close || end < close { continue }
+        let other = after.any { x => x.score == r.score && x.at == at && x.kind is .LayoutBreak }
+        if r.kind is .LayoutBreak && !r.section_end() && !there.any({ x => x.at == at }) && other { return .None }
+        return .Some(Content { at, ..r })
+    }
+    .Some(Content { at: first, ..r })
+}
+
+/// Checks that the music and its marks are all there under a new meter.
+fn check_meter(before: [Content], after: [Content], c: Contract) -> Vec<Violation> {
+    let g = regrid(before, after)
+    let old = before.to_vec()
+    for r in after { if r.kind is .Keysig | .Clef | .Articulation && r.link != 0 && has_row(before, Content { link: 0, ..r }) { g.linked.insert(r.link) } }
+    // A staff that said no key beside one that did keeps it unsaid, or says the same.
+    for r in after { if r.kind is .Keysig && g.linked.contains(r.link) && !has_at(before, r, r.at, .Keysig) &&
+        before.any({ x => x.kind is .Keysig && x.score == r.score && x.at == r.at && x.value == r.value }) { g.stated.push(Content { link: 0, ..r }) } }
+    for r in mut old { if g.linked.contains(r.link) { r.link = 0 } }
+    let expected = Vec.with_capacity<Content>(before.len())
+    // Of keys and staff changes that come to one bar the last one holds, and two breaks of one kind are one.
+    let held: Map<(u32, u16, ms_score.ElementType, u64), u64> = Map.new()
+    for r in repeat_edges(old) {
+        let .Some(x) = g.place(r, before, after) else { continue }
+        if x.kind is .StafftypeChange | .LayoutBreak || x.kind is .Keysig && !x.end_bar {
+            let key = (x.score, x.track, x.kind, meter_word(x.at.reduced()))
+            if held.lookup(key) is .Some(i) && (!(x.kind is .LayoutBreak) || expected[i] == x) { expected[i] = x; continue }
+            held.insert(key, expected.len())
+        }
+        expected.push(x)
+    }
+    for r in g.stated { expected.push(r) }
+    expected.sort()
+    let now = repeat_edges(after)
+    // The rewritten signs of staves that show the same music are linked.
+    for r in mut now { if r.kind is .Keysig | .Clef | .Articulation && g.linked.contains(r.link) { r.link = 0 } }
+    now = now.filter { r => !(r.kind is .Accidental && r.auto_sign || r.kind is .Tuplet && before.any({ x => x.kind is .Tuplet && g.part_of(x, r) })) }
+    now.sort()
+    compare_rows(sounding_rows(expected), sounding_rows(now), c)
+}
+
+/// Whether a tuplet is what bar lines left of another.
+priv fn Regrid.part_of(g: Regrid, whole: Content, r: Content) -> bool {
+    let (at, end) = (g.start(whole.at), g.stop(whole.at.add(whole.length)))
+    r.score == whole.score && r.track == whole.track && r.value == whole.value && g.parts(at, end) && r.at >= at && r.at.add(r.length) <= end
+}
