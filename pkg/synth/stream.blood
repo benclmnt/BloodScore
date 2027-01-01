@@ -83,7 +83,14 @@ priv fn StreamPage.want(p: StreamPage, wave: u64, number: u64) -> bool {
 }
 
 @derive(Copy)
-pub enum NoteEvent { On { pitch: Pitch, velocity: u8, articulation: ms_score.SampleArticulation }, Off(Pitch), Pedal(u8) }
+pub enum NoteEvent {
+    /// `velocity` includes the dynamics of its lane at the attack.
+    On { lane: u8, pitch: Pitch, velocity: u8, articulation: ms_score.SampleArticulation }
+    Off(Pitch)
+    Pedal(u8)
+    /// The dynamics of a lane, for the notes that it is holding. CC11.
+    Swell { lane: u8, level: u8 }
+}
 
 /// The host splits a block at each event. Instruments add to stereo.
 pub trait Instrument<S> {
@@ -114,7 +121,16 @@ struct StreamZone {
     position: u64
     attack: u64
     release: u64
+    /// What a frame of the release leaves of the level.
+    fade: f32
 }
+
+// ampeg_release is the time to silence on an exponential curve. A straight
+// line would keep half the level for half that time: with the second that a
+// piano map asks for, the notes of a trill would pile up on each other.
+const RELEASE_DB: f64 = 80.0
+
+fn release_fade(frames: u64) -> f32 { std.f64.pow(10.0, -RELEASE_DB / 20.0 / std.num.max(1, frames).to_f64()).to_f32() }
 
 @derive(Copy)
 priv struct Playing {
@@ -129,6 +145,10 @@ priv struct Playing {
     attack: u32
     age: u32 = 0
     gain: f32
+    lane: u8
+    /// The level of the lane at the attack, which `gain` includes.
+    struck: f32
+    swell: f32 = 1.0
     pitch: Pitch
     wrapped: bool = false
 }
@@ -174,11 +194,20 @@ pub fn VoicePool.new(limit: u64) -> VoicePool {
     VoicePool { voices: Vec.filled(limit, .None), fades: Vec.filled(limit, Fade {}) }
 }
 
+priv fn natural_levels() -> Vec<f32> { Vec.filled(256, NATURAL_EXPRESSION.to_f32()) }
+
 pub struct Sampler {
     priv pool: VoicePool
     priv desk: u64 = 0
     priv fade_length: u64
     available: Vec<ms_score.SampleArticulation> = []
+    /// Notes outside every recording, and where the nearest one is.
+    covers: Vec<Cover> = []
+    /// It leaves these keys to someone else.
+    far: KeySet = KeySet {}
+    priv levels: Vec<f32> = natural_levels()
+    /// How much of the way to a new level a voice goes in a frame.
+    priv glide: f32
     zones: Vec<StreamZone> = []
     priv missed: u64 = 0
     priv peak: u64 = 0
@@ -194,7 +223,7 @@ pub struct Sampler {
 fn Sampler.new(limit: u64, rate: u32) -> Sampler {
     Sampler {
         keys: [SampleKey { pitch: Pitch.new(k) } for k in 0u8..128]
-        pool: VoicePool.new(limit), fade_length: rate.to_u64()/500
+        pool: VoicePool.new(limit), fade_length: rate.to_u64()/500, glide: 200.0 / rate.to_f32()
     }
 }
 
@@ -228,7 +257,7 @@ fn StreamZone.step(z: StreamZone, pitch: Pitch) -> f64 {
     z.increment * std.f64.pow(2.0, distance / 1200.0)
 }
 
-priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, pages: Pages, slot: u64, mut stereo: [f32], mut missed: u64) -> bool {
+priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, pages: Pages, slot: u64, level: f32, glide: f32, mut stereo: [f32], mut missed: u64) -> bool {
     let .Some(rec) = s.recordings.get_view(z.wave) else { assert false; return false }
     let at: u64 = 0
     let wrap = false
@@ -247,6 +276,8 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, pages: Pages, s
         }
     }
     let .Some(restart) = rec.windows.get_view(index) else { assert false; return false }
+    let ratio = level / v.struck
+    let swell = ratio * ratio
     while at < stereo.len() {
         if v.phase >= rec.frames.to_f64() || v.release == 0 { return false }
         let pos = v.phase.to_u64()
@@ -263,10 +294,11 @@ priv fn Playing.render(mut v: Playing, z: StreamZone, s: Stream, pages: Pages, s
         let end = std.num.min(stop, if head { until } else { (number + 1) * PAGE }).to_f64()
         while at < stereo.len() && v.phase < end && v.release > 0 {
             let i = v.phase.to_u64()
-            let gain = if v.release == std.u64.MAX { v.gain } else {
-                let g = v.gain * (v.release.to_f32() / z.release.to_f32())
+            v.swell += (swell - v.swell) * glide
+            let gain = v.gain * v.swell
+            if v.release != std.u64.MAX {
+                v.gain *= z.fade
                 v.release -= 1
-                g
             }
             if v.age < v.attack {
                 gain *= v.age.to_f32() / v.attack.to_f32()
@@ -333,8 +365,24 @@ priv fn Sampler.index_of(p: Sampler, pitch: Pitch) -> u64 {
 priv struct Strike {
     articulation: ms_score.SampleArticulation
     velocity: u8
+    /// The key and velocity whose recording it plays.
+    zone: (u8, u8)
+    lane: u8
+    /// The level of the lane then.
+    level: f32
     start: u64
     lifted: bool = false
+}
+
+/// A note that no recording covers plays the nearest one, tuned to its own pitch.
+@derive(Copy)
+struct Cover { note: Played, to: Played }
+
+priv fn Sampler.zone_of(p: Sampler, articulation: ms_score.SampleArticulation, pitch: Pitch, velocity: u8) -> Played {
+    let style = if p.available.contains(articulation) { articulation } else { ms_score.SampleArticulation.Ordinary }
+    let note = Played { style, zone: (pitch.key(), velocity) }
+    for c in p.covers { if c.note == note { return c.to } }
+    note
 }
 
 @derive(Copy)
@@ -350,7 +398,8 @@ priv fn StreamZone.accepts(z: StreamZone, cause: Cause, key: u8, velocity: u8, d
         && ((cause is .Down && z.trigger is .Attack) || (cause is .Lift && z.trigger is .Release))
 }
 
-priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, velocity: u8, elapsed: u64, articulation: ms_score.SampleArticulation = .Ordinary) {
+priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, strike: Strike) {
+    let Strike { articulation, velocity, .. } = strike
     let key = pitch.key()
     // One repeatable draw per event. Adjacent random ranges partition
     // the same draw even if there are multiple matching layers.
@@ -359,7 +408,7 @@ priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, velocity: u8, e
     let before = p.pool.serial
     for i in 0..p.zones.len() {
         let .Some(z) = p.zones.get_view(i) else { assert false; return }
-        if z.articulation != articulation || !z.accepts(cause, key, velocity, draw) { continue }
+        if z.articulation != articulation || !z.accepts(cause, strike.zone.0, strike.zone.1, draw) { continue }
         if z.sequence > 1 && p.strikes[key.to_u64()] % z.sequence + 1 != z.position { continue }
         if z.group != 0 {
             for j in 0..p.pool.voices.len() {
@@ -374,12 +423,12 @@ priv fn Sampler.fire(mut p: Sampler, cause: Cause, pitch: Pitch, velocity: u8, e
         let played = if cause is .Controller(_) { Pitch.new(z.root) } else { pitch }
         let level = if z.velocity_track < 0.0 { 127 - velocity } else { velocity }
         let scale = if z.velocity_track == 0.0 { 1.0 } else { std.f64.pow(level.to_f64() / 127.0, z.velocity_track.abs() / 50.0) }
-        let decay = if cause is .Lift { std.f64.pow(10.0, -z.decay * elapsed.to_f64()) } else { 1.0 }
+        let decay = if cause is .Lift { std.f64.pow(10.0, -z.decay * (p.frame - strike.start).to_f64()) } else { 1.0 }
         p.pool.serial += 1
         p.pool.voices[slot] = .Some(Playing {
             attack: std.num.max(z.attack, p.pool.fades[slot].remaining).to_u32()
             desk: p.desk, zone: i, pitch, order: p.pool.serial, gain: z.gain * (scale * decay).to_f32()
-            step: z.step(played)
+            step: z.step(played), lane: strike.lane, struck: strike.level
         })
     }
     if cause is .Down { p.strikes[key.to_u64()] += 1 }
@@ -400,7 +449,7 @@ priv fn Sampler.damp(mut p: Sampler, i: u64, strike: Strike) {
     let pitch = p.keys[i].pitch
     p.keys[i].strike = .None
     p.fade_attacks(pitch)
-    p.fire(.Lift, pitch, strike.velocity, p.frame - strike.start, strike.articulation)
+    p.fire(.Lift, pitch, strike)
 }
 
 impl Instrument<Stream> for Sampler {
@@ -415,12 +464,14 @@ impl Instrument<Stream> for Sampler {
                     p.keys[i].strike = .Some(held)
                 } else { p.damp(i, strike) }
             }
-            .On { pitch, velocity, articulation } => {
+            .On { lane, pitch, velocity, articulation } => {
+                if p.far.has(pitch.key()) { return }
                 let i = p.index_of(pitch)
                 if p.pedal < 64 && p.keys[i].strike.is_some() { p.fade_attacks(pitch) }
-                let style = if p.available.contains(articulation) { articulation } else { ms_score.SampleArticulation.Ordinary }
-                p.keys[i].strike = .Some(Strike { velocity, start: p.frame, articulation: style })
-                p.fire(.Down, pitch, velocity, 0, style)
+                let from = p.zone_of(articulation, pitch, velocity)
+                let strike = Strike { velocity, start: p.frame, articulation: from.style, zone: from.zone, lane, level: p.levels[lane.to_u64()] }
+                p.keys[i].strike = .Some(strike)
+                p.fire(.Down, pitch, strike)
             }
             .Pedal(value) => {
                 if p.pedal == value { return }
@@ -431,8 +482,10 @@ impl Instrument<Stream> for Sampler {
                         if p.keys[key].strike is .Some(s) && s.lifted { p.damp(key, s) }
                     }
                 }
-                p.fire(.Controller(value), Pitch.new(0), 127, 0)
+                p.fire(.Controller(value), Pitch.new(0), Strike { articulation: .Ordinary, velocity: 127, zone: (0, 127), lane: 0, level: p.levels[0], start: p.frame })
             }
+            // From silence a swell would have no limit. PPP is the softest that a score asks for.
+            .Swell { lane, level } => p.levels[lane.to_u64()] = std.num.max(16u8, level).to_f32()
         }
     }
 
@@ -449,7 +502,7 @@ priv fn Sampler.render_slots(mut p: Sampler, s: Stream, pages: Pages, mut stereo
         active += 1
         let v = voice
         let zone = v.zone
-        let live = v.render(p.zones[zone], s, pages, i, mut stereo, mut p.missed)
+        let live = v.render(p.zones[zone], s, pages, i, p.levels[v.lane.to_u64()], p.glide, mut stereo, mut p.missed)
         p.pool.voices[i] = if live { .Some(v) } else { .None }
     }
     p.last_count = active
@@ -472,11 +525,16 @@ impl Instrument<()> for Player {
             .On { pitch, velocity, .. } => p.attack(0, .Live, pitch.key(), velocity, pitch.cents())
             .Off(pitch) => p.release(.Live, pitch.key())
             .Pedal(value) => p.damper(.Live, value >= 64)
+            // Nothing that is played live has a lane with dynamics.
+            .Swell { .. } => ()
         }
     }
 
     fn add_audio(mut p: Player, _source: (), mut stereo: [f32]) { p.mix(mut stereo) }
 }
+
+/// The keys that are too far from every recording of the instrument. MS Basic plays them.
+pub fn Sampler.far_keys(p: Sampler) -> KeySet { p.far }
 
 /// A score attack that would start no region in an installed instrument.
 @derive(Copy)
@@ -493,7 +551,11 @@ pub fn Sampler.prepare_notes(mut p: Sampler, mut stream: Stream, events: [NoteEv
         let pitch = match event {
             .On { pitch, .. } => pitch
             .Off(pitch) => pitch
-            .Pedal(_) => continue
+            .Pedal(_) | .Swell { .. } => continue
+        }
+        if event is .On { velocity, articulation, .. } {
+            let (key, _) = p.zone_of(articulation, pitch, velocity).zone
+            if key != pitch.key() { for z in p.zones { if z.low <= key && key <= z.high { stream.prepare_band(z.step(pitch)) } } }
         }
         if pitch.cents() == 0.0 || !seen.insert(pitch.attribute()) { continue }
         p.keys.push(SampleKey { pitch })
@@ -509,7 +571,7 @@ pub fn Sampler.prepare_notes(mut p: Sampler, mut stream: Stream, events: [NoteEv
     for event in events {
         let before = p.pool.serial
         p.note(event)
-        if event is .On { pitch, velocity, .. } && p.pool.serial == before {
+        if event is .On { pitch, velocity, .. } && p.pool.serial == before && !p.far.has(pitch.key()) {
             return .Some(MissingAttack { key: pitch.key(), velocity })
         }
     }
@@ -528,6 +590,7 @@ pub fn Sampler.reset(mut p: Sampler) {
     p.pool.reset()
     for k in mut p.keys { k.strike = .None }
     p.strikes = [0; 128]
+    for level in mut p.levels { level = NATURAL_EXPRESSION.to_f32() }
     p.pedal = 0
     p.draw = 0
     p.frame = 0

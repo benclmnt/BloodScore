@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
 # Render the installed library and check the floating-point mix before
-# any conversion to integer PCM. No normalization or score-specific gain.
+# any conversion to integer PCM. The limiter must keep every sample in range.
 set -euo pipefail
 . "$(dirname "${BASH_SOURCE[0]}")/env.sh"
 score=${1:-"$REFERENCE/big/Beethoven_Op.125_4.mscz"}

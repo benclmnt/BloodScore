@@ -24,9 +24,11 @@ fn Plan.sample_jobs(p: Plan, start: u64) -> Vec<SampleJob> {
             jobs.push(SampleJob { lane: i, at: if before { std.u64.MAX } else { c.at }, id: p.templates[i].clone(), bank: p.lanes[i].bank, program: p.lanes[i].program, strip: p.lanes[i].strip })
         }
     }
+    let expression = Vec.filled(256, ms_synth.NATURAL_EXPRESSION)
     for c in p.cues {
         let i = c.lane.to_u64()
-        if i < seen.len() && seen[i] is .Some(j) && c.sample_event() is .Some(e) { jobs[j].events.push(e) }
+        if c.kind is .Expression { expression[i] = c.velocity }
+        if i < seen.len() && seen[i] is .Some(j) && c.sample_event(expression[i]) is .Some(e) { jobs[j].events.push(e) }
     }
     move jobs
 }
@@ -60,6 +62,16 @@ fn await_samples(ready: std.sync.Atomic<bool>) -> bool needs { std.tasks.Tasks }
     true
 }
 
+priv fn send_fallback(default_bank: ms_synth.Bank, patches: std.sync.Channel<Fallback>, j: SampleJob, mut decoded: Vec<u64>, whole: bool) {
+    let key = patch_key(0, (j.bank, j.program))
+    let patch: Option<ms_synth.Patch> = .None
+    if !decoded.contains(key) {
+        patch = try { default_bank.prepare(default_bank.nearest(j.bank, j.program)?)? }
+        decoded.push(key)
+    }
+    let _ = patches.send(Fallback { lane: j.lane, whole, key, patch: move patch })
+}
+
 // A single loader owns the filesystem work. It publishes a recording to
 // the disk reader before making its player available to the producer.
 fn load_sections(default_bank: ms_synth.Bank, patches: std.sync.Channel<Fallback>, root: str, jobs: [SampleJob], start: u64, rate: u32,
@@ -76,6 +88,8 @@ fn load_sections(default_bank: ms_synth.Bank, patches: std.sync.Channel<Fallback
         if j.at > start + 500000 { ready.store(true, .Release) }
         let pair: Option<(ms_synth.Sampler, ms_synth.Stream)> = if !j.id.is_empty() && lib is .Some(folder) { open_samples(folder, j.id, rate, j.events) } else { .None }
         if move pair is .Some((player, source)) {
+            // The producer gets the sound for the far keys before the player that lacks them.
+            if !player.far_keys().is_empty() { send_fallback(default_bank, patches, j, mut decoded, false) }
             let shared = std.sync.Shared.new(move source)
             let read = shared.share()
             let result = tails.try_send(move read)
@@ -96,13 +110,7 @@ fn load_sections(default_bank: ms_synth.Bank, patches: std.sync.Channel<Fallback
             }
         } else {
             if !j.id.is_empty() { std.sys.Stdio.eprintln("No playable SFZ for ${j.id}. Using the SoundFont.") }
-            let key = patch_key(0, (j.bank, j.program))
-            let patch: Option<ms_synth.Patch> = .None
-            if !decoded.contains(key) {
-                patch = try { default_bank.prepare(default_bank.nearest(j.bank, j.program)?)? }
-                decoded.push(key)
-            }
-            let _ = patches.send(Fallback { lane: j.lane, key, patch: move patch })
+            send_fallback(default_bank, patches, j, mut decoded, true)
         }
     }
 }
@@ -131,7 +139,7 @@ fn stream_tails(ring: ms_synth.Pages, tails: std.sync.Channel<std.sync.Shared<ms
     true
 }
 
-fn Sampled.collect(mut s: Sampled, attacks: std.sync.Channel<Arrival>, mut pages: Vec<std.sync.Shared<ms_synth.Stream>>) {
+fn Sampled.collect(mut s: Sampled, attacks: std.sync.Channel<Arrival>, mut pages: Vec<std.sync.Shared<ms_synth.Stream>>, expression: [u8]) {
     loop {
         let next = attacks.try_recv()
         let .Ok(a) = move next else { break }
@@ -140,6 +148,7 @@ fn Sampled.collect(mut s: Sampled, attacks: std.sync.Channel<Arrival>, mut pages
         player.join_pool(s.players.len())
         s.strips.push(strip)
         s.players.push(move player)
+        s.swell(lane, expression[lane])
         pages.push_linear(move source)
     }
 }
@@ -148,6 +157,8 @@ fn Sampled.collect(mut s: Sampled, attacks: std.sync.Channel<Arrival>, mut pages
 // assigns the same patch index to any other lanes with that sound.
 struct Fallback {
     lane: u64
+    /// For the lane, or else for keys that its recordings don't reach.
+    whole: bool
     key: u64
     patch: Option<ms_synth.Patch>
 }
@@ -160,8 +171,8 @@ fn Band.collect_fallbacks(mut b: Band, default_bank: ms_synth.Bank, mut fonts: F
     loop {
         let next = patches.try_recv()
         let .Ok(entry) = move next else { break }
-        let Fallback { lane, key, patch } = move entry
-        b.sampled.lanes[lane] = .SoundFont
+        let Fallback { lane, whole, key, patch } = move entry
+        if whole { b.sampled.lanes[lane] = .SoundFont }
         if b.installed.lookup(key) is .Some(index) {
             b.patches[lane] = index
         } else if move patch is .Some(sound) {

@@ -44,19 +44,17 @@ pub fn read_instrument(path: str) -> ms_sfz.Instrument needs { std.sys.Fs } fail
 
 pub fn library_ids() -> Vec<str> { [id.clone() for (id, _) in LIBRARY] }
 
-// Compare the median map at velocity 96 with the same piano attack.
-// Keep the VSCO dynamics intact. Reserve three bits for the sum of
-// sampled desks and SoundFonts. A bare, user-selected map is unscaled.
-pub const ORCHESTRA_GAIN: f32 = 0.125
-pub const VSCO_RMS: f64 = 0.044037255932368104
-const SALAMANDER_RMS: f64 = 0.08575892870681154
+/// How loud a region plays: as its map says, or as loud as every other of the instrument, whatever it was recorded at.
+@derive(Copy)
+enum Balance { Mapped, Even }
 
-pub fn library_gain(path: str) -> f32 {
-    if path.ends_with("SalamanderGrandPianoV3.sfz") { (VSCO_RMS / SALAMANDER_RMS).to_f32() } else { 1.0 }
-}
-
-pub fn Sampler.scale_gain(mut p: Sampler, gain: f32) {
-    for z in mut p.zones { z.gain *= gain }
+// Libraries are recorded at any level. LEVELS brings each map to the
+// loudness of the same notes on MS Basic, so both share one mix. A map
+// that it doesn't know plays as it is.
+priv fn map_level(path: str) -> (Balance, f64) {
+    let file = std.path.file_name(path) ?? ""
+    for (name, balance, db) in LEVELS { if name == file { return (balance, db) } }
+    (.Mapped, 0.0)
 }
 
 @derive(Copy)
@@ -79,24 +77,65 @@ test "the peak check counts both channels before conversion and accepts exact fu
     assert m.peak == 1.2 && m.clips == 2
 }
 
+/// What a region of a program is for, and how loud it plays there.
+@derive(Copy)
+struct RegionUse { style: ms_score.SampleArticulation, balance: Balance, db: f64 }
+
+priv struct StyleMap { bank: ms_sfz.Instrument, dir: str, use: RegionUse }
+
 /// Alternate maps share the instrument's key state, pedals and voice pool.
 /// A release always selects the same map as the attack that opened the key.
 pub struct Program {
-    bank: ms_sfz.Instrument = ms_sfz.Instrument {}
-    styles: Vec<ms_score.SampleArticulation> = []
-    selected: Vec<ms_score.SampleArticulation> = []
+    priv maps: Vec<StyleMap> = []
+    /// What is played on it. Without it, every region may be needed.
+    priv notes: Vec<Played> = []
 }
 
-pub fn Program.add(mut p: Program, choice: MapChoice, move bank: ms_sfz.Instrument, dir: str, style: ms_score.SampleArticulation) {
-    p.selected.push(style)
-    for r in move bank.regions {
-        if !choice.reaches(r, style) { continue }
-        let z = move r
-        z.sample = std.path.join(dir, z.sample)
-        p.bank.regions.push(move z)
-        p.styles.push(style)
+pub fn Program.new() -> Program { Program {} }
+
+/// Adds the map in the file `path`, `bank`, for a style of the notes in `choice`. The first is the ordinary sound.
+pub fn Program.add(mut p: Program, choice: MapChoice, move bank: ms_sfz.Instrument, path: str, style: ms_score.SampleArticulation) {
+    if p.maps.is_empty() { p.notes = choice.played() }
+    let (balance, db) = map_level(path)
+    p.maps.push(StyleMap { bank: move bank, dir: std.path.parent(path) ?? ".", use: RegionUse { style, balance, db } })
+}
+
+/// The recordings that the notes play, and what stands in for the ones that aren't recorded.
+struct Casting {
+    bank: ms_sfz.Instrument = ms_sfz.Instrument {}
+    uses: Vec<RegionUse> = []
+    covers: Vec<Cover> = []
+    /// Keys too far from every recording, for another instrument to play.
+    far: KeySet = KeySet {}
+}
+
+fn Program.cast(p: Program) -> Casting {
+    let c = Casting {}
+    let played = p.notes.clone()
+    for n in mut played {
+        // Its own style, or else the ordinary sound of the instrument.
+        let near: Option<Played> = .None
+        for m in p.maps {
+            if m.use.style == n.style && covering(m.bank.regions, n.zone) is .Some(zone) { near = .Some(Played { zone, ..n }); break }
+        }
+        if near.is_none() && !p.maps.is_empty() && covering(p.maps[0].bank.regions, n.zone) is .Some(zone) {
+            near = .Some(Played { style: p.maps[0].use.style, zone })
+        }
+        let .Some(to) = near else { c.far.add(n.zone.0); continue }
+        if to != n { c.covers.push(Cover { note: n, to }) }
+        n = to
     }
-    for op in move bank.unsupported { p.bank.unsupported.push(move op) }
+    for m in p.maps {
+        for r in m.bank.regions {
+            if !p.notes.is_empty() && !reached(r, m.use.style, played) { continue }
+            let z = r.clone()
+            z.sample = std.path.join(m.dir, z.sample)
+            c.bank.regions.push(move z)
+            c.uses.push(m.use)
+        }
+        for op in m.bank.unsupported { c.bank.unsupported.push(op.clone()) }
+    }
+    move c
 }
 
 pub fn Library.variation(lib: Library, file: str, style: ms_score.SampleArticulation) -> Option<str> {
@@ -113,15 +152,54 @@ pub struct MapChoice {
     priv notes: Vec<NoteEvent> = []
 }
 
+/// A key and velocity in a style.
+@derive(Copy, Eq)
+struct Played { style: ms_score.SampleArticulation, zone: (u8, u8) }
+
+/// The different notes, in the order they are played.
+priv fn MapChoice.played(c: MapChoice) -> Vec<Played> {
+    let styles: Vec<ms_score.SampleArticulation> = []
+    let seen: Set<(u64, u8, u8)> = Set.new()
+    let out: Vec<Played> = []
+    for note in c.notes {
+        let .On { pitch, velocity, articulation, .. } = note else { continue }
+        let i: u64 = 0
+        while i < styles.len() && styles[i] != articulation { i += 1 }
+        if i == styles.len() { styles.push(articulation) }
+        if seen.insert((i, pitch.key(), velocity)) { out.push(Played { style: articulation, zone: (pitch.key(), velocity) }) }
+    }
+    out
+}
+
+priv fn holds(r: ms_sfz.Region, note: (u8, u8)) -> bool {
+    note.0 >= r.low && note.0 <= r.high && note.1 >= r.velocity_low && note.1 <= r.velocity_high
+}
+
 // Release layers use the original strike velocity. Keep every possible
 // round robin and random layer. Pedal layers have no played pitch.
-priv fn MapChoice.reaches(c: MapChoice, r: ms_sfz.Region, style: ms_score.SampleArticulation) -> bool {
-    if c.notes.is_empty() || r.trigger is .Pedal { .. } { return true }
-    for note in c.notes {
-        if note is .On { pitch, velocity, articulation } && articulation == style && pitch.key() >= r.low && pitch.key() <= r.high
-            && velocity >= r.velocity_low && velocity <= r.velocity_high { return true }
+priv fn reached(r: ms_sfz.Region, style: ms_score.SampleArticulation, played: [Played]) -> bool {
+    r.trigger is .Pedal { .. } || played.any({ n => n.style == style && holds(r, n.zone) })
+}
+
+// Past a major third a recording no longer sounds like its instrument.
+priv const STRETCH: i64 = 4
+// A neighbouring key is as good as a layer this much softer or louder.
+priv const KEY_COST: i64 = 12
+
+/// The key and velocity nearest to `note` that an attack is recorded for: its own if there is one, none if all are too far.
+priv fn covering(regions: [ms_sfz.Region], note: (u8, u8)) -> Option<(u8, u8)> {
+    let best: Option<(u8, u8)> = .None
+    let least = std.i64.MAX
+    for r in regions {
+        if !(r.trigger is .Attack) { continue }
+        let key = std.num.clamp(note.0, r.low, r.high)
+        let velocity = std.num.clamp(note.1, r.velocity_low, r.velocity_high)
+        let far = (key.to_i64() - note.0.to_i64()).abs()
+        if far > STRETCH { continue }
+        let cost = far * KEY_COST + (velocity.to_i64() - note.1.to_i64()).abs()
+        if cost < least { least = cost; best = .Some((key, velocity)) }
     }
-    false
+    best
 }
 
 pub fn MapChoice.keyboard(path: str) -> MapChoice { MapChoice { maps: [(.Ordinary, path.clone())] } }
@@ -130,7 +208,7 @@ pub fn Library.maps(lib: Library, file: str, events: [NoteEvent]) -> MapChoice {
     let choice = MapChoice.keyboard(file)
     let seen: Vec<ms_score.SampleArticulation> = [.Ordinary]
     for event in events {
-        let .On { pitch, velocity, articulation } = event else { continue }
+        let .On { lane, pitch, velocity, articulation } = event else { continue }
         if !seen.contains(articulation) {
             seen.push(articulation)
             if lib.variation(file, articulation) is .Some(alt) {
@@ -138,7 +216,7 @@ pub fn Library.maps(lib: Library, file: str, events: [NoteEvent]) -> MapChoice {
             } else { choice.missing.push(articulation) }
         }
         let style = if choice.missing.contains(articulation) { ms_score.SampleArticulation.Ordinary } else { articulation }
-        choice.notes.push(.On { pitch, velocity, articulation: style })
+        choice.notes.push(.On { lane, pitch, velocity, articulation: style })
     }
     move choice
 }

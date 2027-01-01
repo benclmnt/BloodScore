@@ -82,6 +82,29 @@ priv fn recording(path: str, mut b: std.bytes.Bytes) -> Recording needs { std.sy
     move rec
 }
 
+// What an even recording has at the attack before the level of its map.
+priv const EVEN_RMS: f32 = 0.1
+
+/// The loudest twentieth of a second of the attack. A recording that is next to silent counts as louder than it is, so that
+/// evening it out doesn't bring up only its noise.
+priv fn Recording.loudness(rec: Recording) -> f32 {
+    let n = rec.rate.to_u64() / 20
+    let pcm: view Vec<u64> = rec.windows[0].pcm
+    let most: f32 = 0.001
+    let at = HISTORY
+    while at < pcm.len() {
+        let end = std.num.min(pcm.len(), at + n)
+        let sum: f64 = 0.0
+        for i in at..end {
+            let (l, r) = (std.f32.from_bits((pcm[i] & 0xffffffff).to_u32()).to_f64(), std.f32.from_bits((pcm[i] >> 32).to_u32()).to_f64())
+            sum += l * l + r * r
+        }
+        most = std.num.max(most, (sum / (2 * n).to_f64()).sqrt().to_f32())
+        at = end
+    }
+    most
+}
+
 priv fn Recording.preload(mut rec: Recording, fd: std.os.Fd, base: u64, mut b: std.bytes.Bytes)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     let take = std.num.min(rec.frames - base, ATTACK_FRAMES)
@@ -133,12 +156,17 @@ pub fn prepare_stream(bank: ms_sfz.Instrument, dir: str, rate: u32, limit: u64) 
 
 pub fn Program.prepare(p: Program, rate: u32, limit: u64) -> (Sampler, Stream)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
-    let (player, source) = prepare_maps(p.bank, "", rate, limit, p.styles, true)?
-    player.available = p.selected.clone()
+    let cast = p.cast()
+    let (player, source) = prepare_maps(cast.bank, "", rate, limit, cast.uses, true)?
+    player.far = cast.far
+    player.available = [m.use.style for m in p.maps]
+    player.covers = move cast.covers
     (move player, move source)
 }
 
-fn prepare_maps(bank: ms_sfz.Instrument, dir: str, rate: u32, limit: u64, styles: [ms_score.SampleArticulation], pooled: bool) -> (Sampler, Stream)
+// Regions of a program say what they are for, have whole paths and share
+// the pages of the orchestra.
+fn prepare_maps(bank: ms_sfz.Instrument, dir: str, rate: u32, limit: u64, uses: [RegionUse], pooled: bool) -> (Sampler, Stream)
     needs { std.sys.Fs } fails { std.sys.IoError, Error } {
     if limit == 0 || limit > 1024 || rate < 8000 || rate > 384000 || (!pooled && bank.regions.is_empty()) || !bank.unsupported.is_empty() { fail .Sample }
     let ids: Map<str,u64> = Map.new()
@@ -152,24 +180,27 @@ fn prepare_maps(bank: ms_sfz.Instrument, dir: str, rate: u32, limit: u64, styles
             let id = s.recordings.len()
             if windows >= 8192 { fail .TooLarge }
             windows += 1
-            s.recordings.push(recording(if styles.len == 0 { std.path.join(dir, z.sample) } else { z.sample.clone() }, mut scratch)?)
+            s.recordings.push(recording(if !pooled { std.path.join(dir, z.sample) } else { z.sample.clone() }, mut scratch)?)
             ids.insert(z.sample.clone(), id)
             id
         }
         let cycle = s.recordings[wave].cycle(z, mut scratch, mut windows, mut s.history)?
-        let articulation = if styles.len == 0 { ms_score.SampleArticulation.Ordinary } else { styles[p.zones.len()] }
+        let use = if !pooled { RegionUse { style: .Ordinary, balance: .Mapped, db: 0.0 } } else { uses[p.zones.len()] }
+        let level = std.f64.pow(10.0, (if use.balance is .Even { use.db } else { use.db + z.volume }) / 20.0).to_f32()
+        if use.balance is .Even { level *= EVEN_RMS / s.recordings[wave].loudness() }
+        let release = (z.release * rate.to_f64()).round().to_u64()
         let zone = StreamZone {
-            articulation
+            articulation: use.style
             cycle
             wave, low: z.low, high: z.high, velocity_low: z.velocity_low, velocity_high: z.velocity_high
             root: z.root, trigger: z.trigger, velocity_track: z.velocity_track, key_track: z.key_track
             decay: z.decay / (20.0 * rate.to_f64()), group: z.group, off_by: z.off_by
             random_low: z.random_low, random_high: z.random_high
             increment: s.recordings[wave].rate.to_f64() / rate.to_f64() * std.f64.pow(2.0, z.tune / 1200.0)
-            gain: std.f64.pow(10.0, z.volume / 20.0).to_f32()
+            gain: level
             sequence: z.sequence, position: z.position
             attack: (z.attack * rate.to_f64()).round().to_u64()
-            release: (z.release * rate.to_f64()).round().to_u64()
+            release, fade: release_fade(release)
         }
         if zone.trigger is .Pedal { .. } {
             s.prepare_band(zone.step(Pitch.new(zone.root)))

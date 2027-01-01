@@ -12,7 +12,7 @@ tools/streambench.sh "/path/to/VSCO-2-CE/Keys/Organ"
 
 The default location is `$REFERENCE/samples/VSCO-2-CE/Keys/Organ`. The script skips a missing directory. It compares two independent float WAV bounces, then checks the paced render against another offline bounce with a different block size. To keep one capture, run `out/streambench wav "$organ" > capture.wav` with a fresh output path.
 
-Each of 64 simultaneous voices reads a different stereo recording at its native pitch for four seconds. The generated SFZ assigns one key per file for stress testing. The engine accepts PCM16 or PCM24 mono or stereo WAV, key and velocity ranges, root pitch, volume and a linear release. The pure reader takes a map of source files. See `pkg/sfz/read_tests.blood` for includes and inherited headers. Any opcodes in `Instrument.unsupported` carry source locations and prevent playback.
+Each of 64 simultaneous voices reads a different stereo recording at its native pitch for four seconds. The generated SFZ assigns one key per file for stress testing. The engine accepts PCM16 or PCM24 mono or stereo WAV, key and velocity ranges, root pitch, volume and an exponential release that ends 80 dB down. The pure reader takes a map of source files. See `pkg/sfz/read_tests.blood` for includes and inherited headers. Any opcodes in `Instrument.unsupported` carry source locations and prevent playback.
 
 * The render deadline is 256 frames at 48 kHz. Render time includes mixing and note dispatch. It excludes sleeping, file reads on the other task and checking the capture.
 * Late blocks missed the unbuffered period. Queue misses also exhausted the simulated 4096-frame output lead. Missed voice frames count silence from absent sample data. Any queue miss, over-budget render, missing sample frame or byte difference fails the run.
@@ -54,7 +54,7 @@ Set `VSCO_ORGAN` to the same directory used for the disk test to exercise a 16-s
 
 Use `bscore score.mscz -o mix.wav --sfz /path/to/samples` to select sounds by score instrument. Put extracted SFZ maps and their recordings in this folder or one directory below it. For example, keep the original Salamander directory and the [VSCO CE SFZ edition](https://github.com/sgossner/VSCO-2-CE/tree/SFZ) side by side. Preserve the sample paths relative to each map. A file argument still plays the whole score on one keyboard.
 
-Each part gets independent keys and pedals. If a library map is missing or has no attack sample for a note, the export uses MS Basic for that instrument throughout the part. The warning names the part and instrument and gives the first uncovered key and velocity when available. If MS Basic is unavailable, export stops before replacing the WAV. An explicit SFZ file stays selected even when the exporter warns about an uncovered note, so you can render a sparse map such as a release layer on its own.
+Each part gets independent keys and pedals. If a library map is missing or has no attack sample near a note, the export uses MS Basic for that instrument throughout the part. The warning names the part and instrument and gives the first uncovered key and velocity when available. If MS Basic is unavailable, export stops before replacing the WAV. An explicit SFZ file stays selected even when the exporter warns about an uncovered note, so you can render a sparse map such as a release layer on its own.
 
 An installed map with an unsupported opcode or an unreadable recording stops the export. Keep the original library names. Regenerate the table with the following command.
 
@@ -84,7 +84,7 @@ Pages include seven previous frames and eight following frames. The kernel follo
 
 ## Studio
 
-In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. A loader task prepares matching maps in first-use order. Playback waits for instruments due in the next half second. A seek that outruns the loader holds the producer at the affected note. The device callback never waits. If a map is missing, unreadable or lacks an attack sample for a note, the affected playback lane keeps its SoundFont and Studio prints a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
+In Preferences, open Folders and choose an **SFZ library (experimental)** folder. It starts off. Reset the folder to return to SoundFonts. A loader task prepares matching maps in first-use order. Playback waits for instruments due in the next half second. A seek that outruns the loader holds the producer at the affected note. The device callback never waits. If a map is missing, unreadable or lacks an attack sample near a note, the affected playback lane keeps its SoundFont and Studio prints a diagnostic on stderr. The score and its saved mixer settings remain unchanged. The metronome, individual key previews and external MIDI keep their existing paths.
 
 On macOS a sampled plan requests a 128-frame device period at 48 kHz. One block passes through Studio's stereo ring at a time. The producer sleeps until a callback has consumed that block. The audio device must accept this period. The disk reader has its own task and hands over pages in the same way as the standalone test.
 
@@ -104,13 +104,17 @@ The second command plays eight seconds starting at the supplied millisecond with
 
 The CLI and Studio select recordings from the score's attacks, including their keys, velocities and articulations. Each mapped instrument retains all possible takes and release layers for those attacks. The disk reader and mixer share 256 sample voices across instruments. Each slot carries the instrument number as well as its local recording number.
 
-The mapping generator pairs the ordinary filename with alternate recordings from the same family. It recognizes pizzicato, staccato (including string spiccato), single-note tremolo or rolls, and mutes. A missing alternate is reported and uses the ordinary map. If an installed map cannot play an attack, the entire affected instrument uses its SoundFont. Set `BLOODSCORE_SFZ_LIBRARY` to the directory of installed maps when running the streambench tests to check every installed alternate.
+The mapping generator pairs the ordinary filename with alternate recordings from the same family. It recognizes pizzicato, staccato (including string spiccato), single-note tremolo or rolls, and mutes. A missing alternate is reported and uses the ordinary map. A note without a recording takes the nearest key and velocity of its style within four semitones, at its own pitch, then that of the ordinary map. Only an instrument with a note farther away than that uses its SoundFont as a whole, and says so. Set `BLOODSCORE_SFZ_LIBRARY` to the directory of installed maps when running the streambench tests to check every installed alternate.
 
-Run `streambench calibrate LIBRARY` to measure unscaled attacks at velocity 96, one per recorded key. Each measurement is the stereo RMS of the first 250 ms at 48 kHz. Use the median key of each map and the median map of each library. The VSCO reference measured 0.04404 across 21 ordinary maps and Salamander measured 0.08576. Their multipliers are 1 and 0.5135. Mapped mixes have a fixed master gain of 1/8, including their SoundFont voices. A directly selected SFZ file retains its own gain.
+Sampled instruments are tracks of the score player: the fader, balance, mute, reverb send and master of the project apply to them as they do to SoundFonts. A map plays the dynamics of the score by its velocity layers at the attack, and by level while a note is held.
+
+Run `tools/sfz_levels.py LIBRARY` to bring the maps to the loudness of MS Basic. It plays the same notes on each instrument both ways through an export and writes the median difference of each map to `library_levels.blood`. The recordings in VSCO maps differ by 10 dB and more between keys and layers, so those are first made equally loud by their own attack. Salamander is balanced and plays as mapped. A map that the table doesn't know, such as a file given to `--sfz`, has no change of level.
+
+An orchestra at the loudness of MS Basic adds up to several times full scale. A limiter with 5 ms of look-ahead holds the mix below it. It does nothing to a mix that stays below.
 
 ```sh
 blood build --frozen bscore.main -o app/bscore/bscore
 tools/orchestra.sh "$score" out/performance.wav "$REFERENCE/samples"
 ```
 
-This check fails if the mix uses no sample maps or if any channel sample exceeds full scale. The meter runs before PCM conversion. The same master level applies to every score. There is no normalization or limiter.
+This check fails if the mix uses no sample maps or if any channel sample exceeds full scale. The meter runs before PCM conversion. `limited` in its output is the most that the limiter turned the mix down, as a gain.

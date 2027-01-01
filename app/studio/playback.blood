@@ -356,6 +356,7 @@ struct Band {
     counted: u64 = 0
     rate: u64
     room: ms_synth.Room
+    limiter: ms_synth.Limiter
     /// The room still rings.
     ringing: bool = false
     /// The score is playing, rather than single strikes.
@@ -383,10 +384,11 @@ fn Band.rest(mut b: Band) {
     b.ticking = 0
     b.rolling = false
     if b.ringing { b.room = ms_synth.room(b.rate.to_u32()) }
+    if !b.plan.library.is_empty() { b.limiter = ms_synth.Limiter.new(b.rate.to_u32()) }
     b.ringing = false
 }
 
-fn Band.new(rate: u32) -> Band { Band { player: ms_synth.Player.new(rate, POLYPHONY), rate: rate.to_u64(), room: ms_synth.room(rate) } }
+fn Band.new(rate: u32) -> Band { Band { player: ms_synth.Player.new(rate, POLYPHONY), rate: rate.to_u64(), room: ms_synth.room(rate), limiter: ms_synth.Limiter.new(rate) } }
 
 priv fn Band.apply_level(mut b: Band, lane: u64) {
     let strip = b.plan.lanes[lane].strip
@@ -432,7 +434,10 @@ fn Band.seek(mut b: Band, from: f64, after: u64 = 0) {
         if c.kind is .Expression { b.expression[c.lane.to_u64()] = c.velocity } else if c.kind is .Bend { b.bend(c) }
         b.next += 1
     }
-    for lane in 0..b.plan.lanes.len() { b.apply_level(lane) }
+    for lane in 0..b.plan.lanes.len() {
+        b.apply_level(lane)
+        b.sampled.swell(lane, b.expression[lane])
+    }
 }
 
 fn Band.frame_of(b: Band, c: Cue) -> u64 { c.at * b.rate / 1000000 }
@@ -458,9 +463,7 @@ fn Band.mix_dry(mut b: Band, mut stereo: [f32]) {
 fn Band.mix_stream(mut b: Band, mut stereo: [f32], pages: [std.sync.Shared<ms_synth.Stream>], ring: ms_synth.Pages) {
     b.mix_dry_stream(mut stereo, pages, ring)
     ms_synth.reverberate(mut b.room, mut stereo)
-    if b.rolling && !b.plan.library.is_empty() {
-        for x in mut stereo { x *= ms_synth.ORCHESTRA_GAIN }
-    }
+    if !b.plan.library.is_empty() { b.limiter.process(mut stereo) }
     b.ringing = false
     for x in stereo { if x.abs() > FAINT { b.ringing = true; break } }
 }
@@ -483,17 +486,15 @@ fn Band.mix_dry_stream(mut b: Band, mut stereo: [f32], pages: [std.sync.Shared<m
             if b.frame_of(c) > b.frame { break }
             b.tell(c, done)
             let lane = c.lane.to_u64()
-            if b.sampled.send(c) { b.next += 1; continue }
+            if c.kind is .Expression { b.expression[lane] = c.velocity }
+            if b.sampled.send(c, b.expression[lane]) { b.next += 1; continue }
             match c.kind {
                 .Attack => if lane < b.patches.len() { b.player.attack_zone(b.patches[lane], .Lane(c.lane), c.key, c.velocity, c.cents.to_f64(), c.zone ?? c.key) }
                 .Release => b.player.release(.Lane(c.lane), c.key)
                 .Pedal => b.player.pedal(c.lane, c.velocity >= PRESSED)
                 .Sostenuto => b.player.sostenuto(c.lane, c.velocity >= PRESSED)
                 .Bend => b.bend(c)
-                .Expression => {
-                    b.expression[lane] = c.velocity
-                    b.apply_level(lane)
-                }
+                .Expression => b.apply_level(lane)
             }
             b.next += 1
         }
@@ -657,7 +658,7 @@ priv fn Band.voice_lanes(mut b: Band, default_bank: ms_synth.Bank, mut fonts: Fo
     for i in 0..b.plan.lanes.len() {
         // Pending lanes and silent setup-only lanes need no preset.
         // Prepare clicks separately when the mixer or count-in asks.
-        if !b.sampled.lanes.is_empty() && (i >= b.sampled.lanes.len() || !(b.sampled.lanes[i] is .SoundFont)) {
+        if !b.sampled.lanes.is_empty() && (i >= b.sampled.lanes.len() || !(b.sampled.lanes[i] is .SoundFont) && !b.sampled.shares(i)) {
             b.patches.push(std.u64.MAX)
             continue
         }
@@ -745,7 +746,7 @@ priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: S
     let playing = false
     let turn: u64 = 0
     if !await_samples(ready) { return .None }
-    b.sampled.collect(attacks, mut pages)
+    b.sampled.collect(attacks, mut pages, b.expression)
     b.take(move first, default_bank, mut fonts, mut playing, mut turn)
     if b.quit { return .None }
     b.collect_fallbacks(default_bank, mut fonts, patches)
@@ -773,7 +774,7 @@ priv fn Band.play_all(mut b: Band, inbox: std.sync.Channel<Sound>, move first: S
             continue
         }
         if !b.sampled.lanes.is_empty() {
-            b.sampled.collect(attacks, mut pages)
+            b.sampled.collect(attacks, mut pages, b.expression)
             b.collect_fallbacks(default_bank, mut fonts, patches)
             if b.waiting(block) { b.sampled.late += 1; std.tasks.sleep(std.time.nanos(250000)) ?? return .None; continue }
         }

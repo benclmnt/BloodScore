@@ -4,9 +4,14 @@ namespace ms_synth
 @derive(Copy)
 priv struct Cue { frame: u64, event: NoteEvent }
 
+priv fn mix_block() -> Vec<f32> { Vec.filled(2 * MIX_FRAMES, 0.0) }
+
 priv struct Section {
     player: Sampler
     source: Stream
+    /// The track of the score player that it sounds on.
+    track: u64 = 0
+    block: Vec<f32> = mix_block()
     cues: Vec<Cue> = []
     cursor: u64 = 0
 }
@@ -17,16 +22,19 @@ priv fn Section.schedule(mut b: Section, events: [Point], rate: u32) fails { Err
     let pedals = [false; 256]
     let down: u64 = 0
     for e in events {
-        if e.kind != 0x90 && e.kind != 0x80 && !(e.kind == 0xb0 && e.a == 64) { continue }
+        if e.kind != 0x90 && e.kind != 0x80 && !(e.kind == 0xb0 && (e.a == 64 || e.a == 11 || e.a == 121)) { continue }
         if e.time < 0 || e.time.to_u64() > std.u64.MAX / rate.to_u64() { fail Error.InvalidTime }
         let lane = Input.Lane(e.channel)
         let event: NoteEvent = if e.kind == 0x90 && e.b != 0 {
             let pitch = Pitch.new(e.a, e.tuning)
             if held.press(OutputKey { pitch }, lane, KeyOnset { micros: e.time.to_u64() }) is .Join { continue }
-            .On { pitch, velocity: e.b, articulation: e.articulation }
+            if b.cues.is_empty() { b.track = e.sequence.to_u64() }
+            .On { lane: e.channel, pitch, velocity: e.b, articulation: e.articulation }
         } else if e.kind == 0x80 || e.kind == 0x90 {
             let .Some(target) = held.lift(lane, Pitch.new(e.a, e.tuning)) else { continue }
             .Off(target.pitch)
+        } else if e.a != 64 {
+            .Swell { lane: e.channel, level: if e.a == 11 { e.b } else { NATURAL_EXPRESSION } }
         } else {
             let i = e.channel.to_u64()
             if pedals[i] == (e.b >= 64) { continue }
@@ -39,20 +47,23 @@ priv fn Section.schedule(mut b: Section, events: [Point], rate: u32) fails { Err
     }
 }
 
+/// A score played by sampled desks and SoundFonts into one WAV. Every desk is a track of the score player, with the
+/// fader, the reverb send and the master that its instrument has in the project.
 pub struct Bounce {
     priv pool: VoicePool = VoicePool.new(ENSEMBLE_VOICES)
     priv pages: Pages = Pages.new(ENSEMBLE_VOICES)
     priv sections: Vec<Section> = []
-    priv fallback: Vec<Playback> = []
     priv scratch: std.bytes.Bytes
-    priv stereo: Vec<f32> = Vec.filled(512, 0.0)
-    priv rate: u32
+    priv score: Playback
+    priv limiter: Limiter
+    priv samples: Vec<f32> = mix_block()
     priv format: SampleFormat
-    priv frame: u64 = 0
-    priv length: u64
     priv size: u64
+    priv length: u64
+    /// Frames of the score played, and frames in the file.
+    priv frame: u64 = 0
+    priv written: u64 = 0
     priv meter: SampleMeter = SampleMeter {}
-    priv gain: f32 = 1.0
     priv peak: u64 = 0
     priv busiest: u64 = 0
 }
@@ -64,7 +75,6 @@ pub struct Desk { priv index: u64 }
 
 pub struct Orchestra {
     priv events: Vec<Point>
-    priv length: u64
     priv requested: Map<(u64, u64), u64> = Map.new()
     priv hits: Vec<Vec<NoteEvent>> = []
     priv rate: u32
@@ -72,12 +82,19 @@ pub struct Orchestra {
     priv routes: Vec<Option<Desk>> = []
 }
 
-pub fn Orchestra.new(score: ms_score.Score, rate: u32, owners: [(u64,u64)]) -> Orchestra
+pub fn Orchestra.new(score: ms_score.Score, options: AudioOptions, owners: [(u64,u64)]) -> Orchestra
     fails { Error, ms_midi.Error } {
-    let (file, timeline) = ms_midi.render_timed(score, ms_midi.Options { soundfont: true })?
-    let length = score_frames(score, timeline, rate)?
+    let (file, timeline) = ms_midi.render_timed(score, ms_midi.Options { expand_repeats: options.expand_repeats, soundfont: true }, Map.new(), options.fixed_lanes())?
     let events = points(file, .Score, timeline, score.tempo, mixer_ranks(score))?
-    let o = Orchestra { rate, length, events: move events }
+    // SF2 players get the dynamics as CC11. Recordings are of a dynamic, so
+    // the strike itself has to say which one.
+    let levels: [u8; 256] = [NATURAL_EXPRESSION; 256]
+    for e in mut events {
+        if e.kind == 0xb0 && e.a == 11 { levels[e.channel.to_u64()] = e.b }
+        if e.kind == 0xb0 && e.a == 121 { levels[e.channel.to_u64()] = NATURAL_EXPRESSION }
+        if e.kind == 0x90 && e.b != 0 { e.b = ms_midi.full_velocity(e.b, levels[e.channel.to_u64()]) }
+    }
+    let o = Orchestra { rate: options.rate, events: move events }
     for e in o.events {
         if e.mixer.to_u64() >= owners.len { fail Error.InvalidTime }
         if e.kind != 0x90 || e.b == 0 { continue }
@@ -88,7 +105,7 @@ pub fn Orchestra.new(score: ms_score.Score, rate: u32, owners: [(u64,u64)]) -> O
             o.requested.insert(key, index)
             index
         }
-        o.hits[i].push(.On { pitch: Pitch.new(e.a, e.tuning), velocity: e.b, articulation: e.articulation })
+        o.hits[i].push(.On { lane: e.channel, pitch: Pitch.new(e.a, e.tuning), velocity: e.b, articulation: e.articulation })
     }
     move o
 }
@@ -98,10 +115,9 @@ pub fn Orchestra.choice(o: Orchestra, lib: Library, file: str, part: u64, inst: 
     lib.maps(file, o.hits[i])
 }
 
-pub fn Orchestra.install(mut o: Orchestra, instrument: Program, voices: u64, gain: f32) -> Desk
+pub fn Orchestra.install(mut o: Orchestra, instrument: Program, voices: u64) -> Desk
     needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let (player, source) = instrument.prepare(o.rate, voices)?
-    player.scale_gain(gain)
     o.sections.push(Section { player: move player, source: move source })
     Desk { index: o.sections.len() - 1 }
 }
@@ -114,42 +130,48 @@ pub fn Orchestra.lane(mut o: Orchestra, section: Option<Desk>) { o.routes.push(s
 pub enum Mapping { Library, Keyboard }
 
 pub struct Arrangement {
-    priv wave: Bounce
-    priv external: Vec<bool> = []
+    priv sections: Vec<Section> = []
+    priv external: Vec<LanePlayer> = []
     /// First uncovered attack per instrument, identified by its first lane.
     pub gaps: Vec<(u64, MissingAttack)> = []
+    /// The keys that MS Basic plays for a sampled instrument, by its first lane.
+    pub far: Vec<(u64, Vec<u8>)> = []
 }
 
-pub fn Arrangement.needs_bank(a: Arrangement) -> bool { a.external.any({ sampled => !sampled }) }
+pub fn Arrangement.needs_bank(a: Arrangement) -> bool { a.external.any({ by => match by { .SoundFont => true, .Other { except } => !except.is_empty() } }) }
 
-pub fn Orchestra.schedule(move o: Orchestra, format: SampleFormat, mapping: Mapping) -> Arrangement
+pub fn Orchestra.schedule(move o: Orchestra, options: AudioOptions, mapping: Mapping) -> Arrangement
     fails { Error } {
     let rate = o.rate
-    let length = o.length
-    let size = wave_size(rate, length, format)?
+    let solo = options.has_solo()
     let events: Vec<Vec<Point>> = [[] for _ in o.sections]
     for e in o.events {
         let lane = e.mixer.to_u64()
         if lane >= o.routes.len() { fail Error.InvalidTime }
+        if options.track_mix(e.mixer).muted(solo) { continue }
         if o.routes[lane] is .Some(i) { events[i.index].push(e) }
     }
-    let a = Arrangement { wave: Bounce { scratch: read_buffer(), rate, format, length, size } }
-    let sampled: Vec<bool> = []
+    let a = Arrangement {}
+    let players: Vec<LanePlayer> = []
     let gaps: Vec<Option<MissingAttack>> = []
+    let told: Vec<u64> = []
     for section in move o.sections {
         let part = move section
-        part.schedule(events[sampled.len()], rate)?
+        part.schedule(events[players.len()], rate)?
         let gap = part.player.prepare_notes(mut part.source, [c.event for c in part.cues])
         let use_map = mapping is .Keyboard || gap.is_none()
         gaps.push(gap)
-        sampled.push(use_map)
-        if use_map { part.player.join_pool(a.wave.sections.len()); a.wave.sections.push(move part) }
+        players.push(if use_map { .Other { except: part.player.far } } else { .SoundFont })
+        if use_map { part.player.join_pool(a.sections.len()); a.sections.push(move part) }
     }
-    if mapping is .Library && !a.wave.sections.is_empty() { a.wave.gain = ORCHESTRA_GAIN }
     // All lanes of a desk share one routing decision. Report its gap once.
     for i in 0..o.routes.len() {
-        let .Some(d) = o.routes[i] else { a.external.push(false); continue }
-        a.external.push(sampled[d.index])
+        let .Some(d) = o.routes[i] else { a.external.push(.SoundFont); continue }
+        a.external.push(players[d.index])
+        if players[d.index] is .Other { except } && !except.is_empty() && !told.contains(d.index) {
+            a.far.push((i, except.list()))
+            told.push(d.index)
+        }
         if gaps[d.index] is .Some(miss) {
             a.gaps.push((i, miss))
             gaps[d.index] = .None
@@ -158,31 +180,26 @@ pub fn Orchestra.schedule(move o: Orchestra, format: SampleFormat, mapping: Mapp
     move a
 }
 
-pub fn Arrangement.bounce(move a: Arrangement, score: ms_score.Score, move bank: Option<Bank>) -> Bounce
+/// Without desks that need it, `bank` may be none.
+pub fn Arrangement.bounce(move a: Arrangement, score: ms_score.Score, move bank: Option<Bank>, options: AudioOptions, format: SampleFormat) -> Bounce
     fails { Error, ms_midi.Error } {
-    if a.needs_bank() {
-        let .Some(font) = move bank else { fail .Sample }
-        let (player, _) = font.play_score(score, AudioOptions { rate: a.wave.rate }, a.external)?
-        a.wave.fallback.push(move player)
-    }
-    a.wave
+    if a.needs_bank() && bank.is_none() { fail .Sample }
+    let font = move bank ?? Bank.silent()
+    let (player, frames) = font.play_score(score, options, a.external)?
+    for part in a.sections { player.seat(part.track) }
+    let size = wave_size(options.rate, frames, format)?
+    Bounce { scratch: read_buffer(), sections: move a.sections, score: move player, limiter: Limiter.new(options.rate), format, size, length: frames }
 }
 
 /// Split at exact event frames. The offline reader services requests
 /// synchronously and cannot pass off starvation as a silent passage.
-pub fn Bounce.append(mut b: Bounce, mut bytes: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
-    if b.frame >= b.length { return false }
-    if b.frame == 0 { wave_header(mut bytes, b.rate, b.size, b.format) }
+priv fn Bounce.play(mut b: Bounce, frames: u64) needs { std.sys.Fs } fails { Error, std.sys.IoError } {
     let start = b.frame
-    let end = std.num.min(b.length, start + b.stereo.len()/2)
-    for x in mut b.stereo { x = 0.0 }
-    let count = (end-start)*2
-    for p in mut b.fallback { p.mix(mut b.stereo.items.slice_mut(0, count)) }
-    let frame = start
-    while frame < end {
-        let next = end
+    for part in mut b.sections { for x in mut part.block { x = 0.0 } }
+    while b.frame < start + frames {
+        let next = std.num.min(start + frames, b.frame + READ_FRAMES)
         for part in mut b.sections {
-            while part.cursor < part.cues.len() && part.cues[part.cursor].frame <= frame {
+            while part.cursor < part.cues.len() && part.cues[part.cursor].frame <= b.frame {
                 part.player.play(mut b.pool, part.cues[part.cursor].event)
                 part.cursor += 1
             }
@@ -194,17 +211,37 @@ pub fn Bounce.append(mut b: Bounce, mut bytes: std.bytes.Bytes) -> bool needs { 
             let _ = b.sections[desk].source.serve(b.pages, slot, desk, mut b.scratch)?
         }
         for part in mut b.sections {
-            part.render(mut b.pool, b.pages, mut b.stereo.items.slice_mut((frame-start)*2, (next-start)*2))
+            part.render(mut b.pool, b.pages, 2 * (b.frame - start), 2 * (next - start))
             if part.player.missed_frames() != 0 { fail .Sample }
             voices += part.player.rendered()
         }
-        if voices > b.peak { b.peak = voices; b.busiest = frame }
-        frame = next
+        if voices > b.peak { b.peak = voices; b.busiest = b.frame }
+        b.frame = next
     }
-    if b.gain != 1.0 { for i in 0..count { b.stereo[i] *= b.gain } }
-    b.meter.measure(b.stereo[0..count])
-    b.frame = end
-    wave_samples(mut bytes, b.stereo[0..((end-start)*2)], b.format)
+    for i in 0..b.sections.len() { b.score.lend(i, b.sections[i].block) }
+}
+
+// The disk is asked for the next pages this often, well within one page.
+priv const READ_FRAMES: u64 = 256
+
+pub fn Bounce.append(mut b: Bounce, mut bytes: std.bytes.Bytes) -> bool needs { std.sys.Fs } fails { Error, std.sys.IoError } {
+    if b.frame == 0 { wave_header(mut bytes, b.score.sample_rate(), b.size, b.format) }
+    else if b.written == b.length { return false }
+    let frames = std.num.min(b.length - b.frame, MIX_FRAMES)
+    // Behind the last frame, silence pushes the rest out of the limiter.
+    let more = if frames < MIX_FRAMES { std.num.min(MIX_FRAMES - frames, b.limiter.delay()) } else { 0 }
+    let skip = std.num.min(b.limiter.delay() - std.num.min(b.limiter.delay(), b.frame), frames + more)
+    for x in mut b.samples { x = 0.0 }
+    if frames > 0 {
+        b.play(frames)?
+        b.score.mix(mut b.samples.items.slice_mut(0, 2 * frames))
+    }
+    b.limiter.process(mut b.samples.items.slice_mut(0, 2 * (frames + more)))
+    let count = std.num.min(frames + more - skip, b.length - b.written)
+    let out = b.samples[2 * skip..2 * (skip + count)]
+    b.meter.measure(out)
+    wave_samples(mut bytes, out, b.format)
+    b.written += count
     true
 }
 
@@ -215,9 +252,9 @@ pub fn Bounce.statistics(b: Bounce) -> str {
         stolen += part.player.steals()
         buffers += part.source.buffer_bytes()
     }
-    "sfz_sections=${b.sections.len()} voices=${b.peak} peak_ms=${b.busiest*1000/b.rate.to_u64()} steals=$stolen sample_buffers=$buffers level=${b.meter.peak} clips=${b.meter.clips}"
+    "sfz_sections=${b.sections.len()} voices=${b.peak} peak_ms=${b.busiest*1000/b.score.sample_rate().to_u64()} steals=$stolen sample_buffers=$buffers limited=${b.limiter.deepest()} level=${b.meter.peak} clips=${b.meter.clips}"
 }
 
-priv fn Section.render(mut s: Section, mut pool: VoicePool, pages: Pages, mut stereo: [f32]) {
-    s.player.mix_pool(mut pool, s.source, pages, mut stereo)
+priv fn Section.render(mut s: Section, mut pool: VoicePool, pages: Pages, from: u64, to: u64) {
+    s.player.mix_pool(mut pool, s.source, pages, mut s.block.items.slice_mut(from, to))
 }

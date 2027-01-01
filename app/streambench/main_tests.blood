@@ -75,11 +75,11 @@ test "a released voice is reused before an older held note" {
         files.insert("x.sfz", "<group> sample=ramp.wav ampeg_release=0.5\n<region> key=60\n<region> key=61\n<region> key=62")
         let (p, pages) = ms_synth.prepare_stream(ms_sfz.read("x.sfz", files)?, dir.path(), RATE, 2)?
         let block = [0.0f32; 8]
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
         p.add_audio(pages, mut block)
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(61), velocity: 127 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(61), velocity: 127 })
         p.note(.Off(ms_synth.Pitch.new(61)))
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(62), velocity: 127 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(62), velocity: 127 })
         let after = [0.0f32; 2]
         p.add_audio(pages, mut after)
         assert p.peak_voices() == 2 && after[0] == 6.0 / 32768.0
@@ -96,14 +96,69 @@ test "a release is sample accurate even when the remaining block is longer" {
         files.insert("x.sfz", "<region> key=60 sample=ramp.wav ampeg_release=0.001 lovel=64")
         let (p, pages) = ms_synth.prepare_stream(ms_sfz.read("x.sfz", files)?, dir.path(), RATE, 2)?
         let out = [0.0f32; 128]
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 63 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 63 })
         p.add_audio(pages, mut out[0..4])
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
         p.add_audio(pages, mut out[4..10])
         p.note(.Off(ms_synth.Pitch.new(60)))
         p.add_audio(pages, mut out[10..128])
         assert out[0] == 0.0 && out[4] == 1.0 / 32768.0 && out[10] == 4.0 / 32768.0
         assert out[104] > 0.0 && out[106] == 0.0
+    }
+}
+
+test "a held note follows the dynamics of its lane alone, without a step" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("swell")?
+        defer dir.close_quiet()
+        ramp(dir.path(), 8000)?
+        let files: Map<str,str> = Map.new()
+        files.insert("x.sfz", "<region> sample=ramp.wav pitch_keytrack=0")
+        let (p, pages) = ms_synth.prepare_stream(ms_sfz.read("x.sfz", files)?, dir.path(), RATE, 2)?
+        p.note(.Swell { lane: 1, level: 32 })
+        p.note(.On { lane: 1, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
+        let out = [0.0f32; 4002]
+        p.add_audio(pages, mut out[0..2])
+        // What the lane had at the attack is in the velocity.
+        assert out[0] == 1.0 / 32768.0
+        p.note(.Swell { lane: 0, level: 127 })
+        p.add_audio(pages, mut out[2..4])
+        assert out[2] == 2.0 / 32768.0
+        for x in mut out { x = 0.0 }
+        // Twice the level of a square law is four times the sound.
+        p.note(.Swell { lane: 1, level: 64 })
+        p.add_audio(pages, mut out)
+        assert out[0] < 3.1 / 32768.0
+        assert (out[4000] / (2003.0 / 32768.0) - 4.0).abs() < 0.01
+    }
+}
+
+test "a note without a recording takes the nearest one at its own pitch" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("nearest")?
+        defer dir.close_quiet()
+        ramp(dir.path(), 8000)?
+        let file = std.path.join(dir.path(), "Kazoo.sfz")
+        std.sys.write_text(file, "<global> sample=ramp.wav pitch_keycenter=60 amp_veltrack=0 <region> lokey=58 hikey=60 hivel=80 volume=-6 <region> key=60 lovel=81 <region> key=60 trigger=release")?
+        let lib = ms_synth.Library.open(dir.path())?
+        // An octave away it would be another instrument, so the note goes elsewhere.
+        for (key, velocity, frames, half) in [(60u8, 70u8, 1.0f64, true), (62, 70, 1.122462, true), (57, 90, 0.840896, true), (48, 70, 0.0, false)] {
+            let down = ms_synth.NoteEvent.On { lane: 0, pitch: ms_synth.Pitch.new(key), velocity, articulation: .Ordinary }
+            let events: Vec<ms_synth.NoteEvent> = [down, .Off(ms_synth.Pitch.new(key))]
+            let program = ms_synth.Program.new()
+            program.add(lib.maps(file, events), ms_synth.read_instrument(file)?, file, .Ordinary)
+            let (player, recordings) = program.prepare(RATE, 2)?
+            assert player.prepare_notes(mut recordings, events).is_none()
+            assert player.far_keys().has(key) == (frames == 0.0)
+            if frames == 0.0 { assert player.far_keys().list() == [key]; continue }
+            let out = [0.0f32; 2002]
+            player.join_pool(0)
+            let pool = ms_synth.VoicePool.new(2)
+            player.play(mut pool, down)
+            player.mix_pool(mut pool, recordings, ms_synth.Pages.new(2), mut out)
+            let expected = (1000.0 * frames + 1.0) / 32768.0 * (if half { 0.501187 } else { 1.0 })
+            assert (out[2000].to_f64() / expected - 1.0).abs() < 0.001
+        }
     }
 }
 
@@ -116,7 +171,7 @@ test "a lifted key releases once at pedal up using its attack velocity" {
         files.insert("p.sfz", "<global> sample=ramp.wav key=60 ampeg_release=0 amp_veltrack=0 <region> hivel=70 <region> lovel=71 volume=-6 <region> trigger=release hivel=70")
         let (p, pages) = ms_synth.prepare_stream(ms_sfz.read("p.sfz", files)?, dir.path(), RATE, 4)?
         let out = [0.0f32; 12]
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 70 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 70 })
         p.add_audio(pages, mut out[0..2])
         p.note(.Pedal(127))
         p.note(.Off(ms_synth.Pitch.new(60)))
@@ -168,9 +223,9 @@ test "the optional Salamander piano streams attacks and pedal releases" {
         let samples = Vec.filled<f32>(RATE.to_u64()*2, 0.0)
         let total: u64 = 0
         for i in 0u64..375 {
-            if i == 0 { p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 42 }) }
+            if i == 0 { p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 42 }) }
             if i == 30 { p.note(.Pedal(127)) }
-            if i == 35 { p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(65), velocity: 112 }) }
+            if i == 35 { p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(65), velocity: 112 }) }
             if i == 60 { p.note(.Off(ms_synth.Pitch.new(60))); p.note(.Off(ms_synth.Pitch.new(65))) }
             if i == 190 { p.note(.Pedal(0)) }
             total += pages.fill(mut scratch)?
@@ -201,7 +256,9 @@ test "sustain loops leave the cycle on pedal up while continuous loops keep wrap
             let release = [0.0f32; 8]
             p.add_audio(pages, mut release)
             let last = if mode == "loop_sustain" { 20005.0f32 } else { 20002.0f32 }
-            assert release[6] == (47997.0f32 / 48000.0) * (last / 32768.0)
+            // 80 dB in the second of the release, so a 4000th of a decade in each frame of it.
+            let level = std.f64.pow(10.0, -4.0 * 3.0 / 48000.0).to_f32() * (last / 32768.0)
+            assert (release[6] - level).abs() < 0.000001
             assert p.missed_frames() == 0
         }
     }
@@ -318,12 +375,13 @@ test "a short note releases from its current attack level" {
         assert bank.regions[0].dynamic_envelope
         let (p, pages) = ms_synth.prepare_stream(bank, dir.path(), RATE, 1)?
         let out = [0.0f32; 144]
-        p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
+        p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
         p.add_audio(pages, mut out[0..48])
         p.note(.Off(ms_synth.Pitch.new(60)))
         p.add_audio(pages, mut out[48..144])
         assert out[0] == 0.0 && out[24] == 13.0 / 131072.0
-        assert out[48] == 25.0 / 65536.0 && out[96] == 49.0 / 131072.0
+        // Half way through the release only a hundredth is left.
+        assert out[48] == 25.0 / 65536.0 && (out[96] / (49.0 / 65536.0) - 0.01).abs() < 0.0001
     }
 }
 
@@ -338,12 +396,12 @@ test "alternating strikes count independently per key" {
         assert bank.regions[1].group_label == "hits"
         let (p, pages) = ms_synth.prepare_stream(bank, dir.path(), RATE, 2)?
         // The coverage pass must not advance the first take.
-        assert p.prepare_notes(mut pages, [.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 }]).is_none()
+        assert p.prepare_notes(mut pages, [.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 }]).is_none()
         assert !p.sounding()
         let out = [0.0f32; 6]
         for i in 0u64..3 {
             let key = if i == 1 { 62u8 } else { 60u8 }
-            p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(key), velocity: 127 })
+            p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(key), velocity: 127 })
             p.add_audio(pages, mut out[i*2..i*2+2])
             p.note(.Off(ms_synth.Pitch.new(key)))
         }
@@ -351,7 +409,7 @@ test "alternating strikes count independently per key" {
 
         files.insert("partial.sfz", "<region> sample=ramp.wav seq_length=2 seq_position=1")
         let (partial, sparse) = ms_synth.prepare_stream(ms_sfz.read("partial.sfz", files)?, dir.path(), RATE, 2)?
-        let gap = partial.prepare_notes(mut sparse, [.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 }, .Off(ms_synth.Pitch.new(60)), .On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 72 }])
+        let gap = partial.prepare_notes(mut sparse, [.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 }, .Off(ms_synth.Pitch.new(60)), .On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 72 }])
         assert gap is .Some(missing) && missing.key == 60 && missing.velocity == 72
     }
 }
@@ -367,9 +425,9 @@ test "a stolen or choked voice fades across short blocks without keeping its dis
             files.insert("x.sfz", "<group> sample=ramp.wav <region> key=60 off_by=1 <region> key=61 $choke")
             let (p, pages) = ms_synth.prepare_stream(ms_sfz.read("x.sfz", files)?, dir.path(), RATE, voices)?
             let first = [0.0f32; 1024]
-            p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
+            p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(60), velocity: 127 })
             p.add_audio(pages, mut first)
-            p.note(.On { articulation: .Ordinary, pitch: ms_synth.Pitch.new(61), velocity: 127 })
+            p.note(.On { lane: 0, articulation: .Ordinary, pitch: ms_synth.Pitch.new(61), velocity: 127 })
             let after = [0.0f32; 194]
             p.add_audio(pages, mut after[0..62])
             p.add_audio(pages, mut after[62..194])
@@ -416,26 +474,26 @@ test "an octave rise filters out alternating samples even at integral phases" {
     }
 }
 
-test "an installed articulation with no reachable layer still reports its gap" {
+test "an installed articulation without a layer for a note takes the nearest" {
     provide { std.sys.Host } {
         let dir = std.r#test.TempDir.with_prefix("styles")?
         defer dir.close_quiet()
         ramp(dir.path(), 64)?
         let file = std.path.join(dir.path(), "FluteSusVib.sfz")
         std.sys.write_text(file, "<region> key=60 sample=ramp.wav\n<region> key=61 sample=unused.wav")?
-        std.sys.write_text(std.path.join(dir.path(), "FluteStac.sfz"), "<region> key=60 lovel=65 sample=unused.wav")?
+        std.sys.write_text(std.path.join(dir.path(), "FluteStac.sfz"), "<region> key=60 lovel=65 sample=ramp.wav")?
         let lib = ms_synth.Library.open(dir.path())?
         let events: Vec<ms_synth.NoteEvent> = [
-            .On { pitch: ms_synth.Pitch.new(60), velocity: 64, articulation: .Mute }, .Off(ms_synth.Pitch.new(60))
-            .On { pitch: ms_synth.Pitch.new(60), velocity: 64, articulation: .Staccato }
+            .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 64, articulation: .Mute }, .Off(ms_synth.Pitch.new(60))
+            .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 64, articulation: .Staccato }
         ]
         let choice = lib.maps(file, events)
         assert choice.maps.len() == 2 && choice.missing.len() == 1 && choice.missing[0] is .Mute
-        let program = ms_synth.Program {}
-        for (style, path) in choice.maps { program.add(choice, ms_synth.read_instrument(path)?, dir.path(), style) }
+        let program = ms_synth.Program.new()
+        for (style, path) in choice.maps { program.add(choice, ms_synth.read_instrument(path)?, path, style) }
         let (player, recordings) = program.prepare(RATE, 1)?
         assert player.prepare_notes(mut recordings, events[0..2]).is_none()
-        assert player.prepare_notes(mut recordings, events).is_some()
+        assert player.prepare_notes(mut recordings, events).is_none()
     }
 }
 
@@ -451,7 +509,7 @@ test "a shared slot follows its new desk across disk reads at the same local wav
         let ring = ms_synth.Pages.new(1)
         let scratch = ms_synth.read_buffer()
         for desk in 0u64..2 {
-            let down = ms_synth.NoteEvent.On { pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Ordinary }
+            let down = ms_synth.NoteEvent.On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Ordinary }
             if desk == 0 { first.play(mut pool, down) } else { second.play(mut pool, down) }
             let reads: u64 = 0
             for step in 0u64..100 {
@@ -478,15 +536,22 @@ test "the selected attack plays its own recording and missing styles use the ord
         ramp(dir.path(), 128)?
         let file = std.path.join(dir.path(), "FluteSusVib.sfz")
         std.sys.write_text(file, "<region> key=60 sample=ramp.wav")?
-        std.sys.write_text(std.path.join(dir.path(), "FluteStac.sfz"), "<region> key=60 volume=-12 sample=ramp.wav")?
+        // The same with its channels exchanged.
+        let other = std.sys.Fs.read(std.path.join(dir.path(), "ramp.wav"))?
+        for i in 0u64..128 {
+            let at = 44 + 4 * i
+            for k in at..at + 2 { let x = other[k]; other[k] = other[k + 2]; other[k + 2] = x }
+        }
+        std.sys.Fs.write(std.path.join(dir.path(), "short.wav"), other)?
+        std.sys.write_text(std.path.join(dir.path(), "FluteStac.sfz"), "<region> key=60 sample=short.wav")?
         let lib = ms_synth.Library.open(dir.path())?
         let events: Vec<ms_synth.NoteEvent> = [
-            .On { pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Mute }
-            .On { pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Staccato }
+            .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Mute }
+            .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 127, articulation: .Staccato }
         ]
         let choice = lib.maps(file, events)
-        let program = ms_synth.Program {}
-        for (style, path) in choice.maps { program.add(choice, ms_synth.read_instrument(path)?, dir.path(), style) }
+        let program = ms_synth.Program.new()
+        for (style, path) in choice.maps { program.add(choice, ms_synth.read_instrument(path)?, path, style) }
         let (player, recordings) = program.prepare(RATE, 2)?
         let ring = ms_synth.Pages.new(2)
         let pool = ms_synth.VoicePool.new(2)
@@ -498,8 +563,7 @@ test "the selected attack plays its own recording and missing styles use the ord
             player.play(mut pool, events[i])
             let out = [0.0f32; 2]
             player.mix_pool(mut pool, recordings, ring, mut out)
-            let sample = out[0]*32768.0
-            if i == 0 { assert sample == 1.0 } else { assert sample > 0.25 && sample < 0.26 }
+            assert out[0] == -out[1] && (out[0] > 0.0) == (i == 0)
         }
     }
 }
@@ -520,10 +584,10 @@ test "every installed alternate map is playable" {
         for id in ms_synth.library_ids() {
             let .Some(file) = lib.find(id) else { continue }
             let choices = lib.maps(file, [
-                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Pizzicato }
-                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Staccato }
-                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Tremolo }
-                .On { pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Mute }
+                .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Pizzicato }
+                .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Staccato }
+                .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Tremolo }
+                .On { lane: 0, pitch: ms_synth.Pitch.new(60), velocity: 96, articulation: .Mute }
             ])
             for (style, path) in choices.maps {
                 if style is .Ordinary { continue }
@@ -549,8 +613,8 @@ test "timpani rolls select the roll map and a missing short variant keeps the hi
         let lib = ms_synth.Library.open(dir.path())?
         let file = lib.find("timpani") ?? ""
         let choices = lib.maps(file, [
-            .On { pitch: ms_synth.Pitch.new(48), velocity: 96, articulation: .Staccato }
-            .On { pitch: ms_synth.Pitch.new(48), velocity: 96, articulation: .Tremolo }
+            .On { lane: 0, pitch: ms_synth.Pitch.new(48), velocity: 96, articulation: .Staccato }
+            .On { lane: 0, pitch: ms_synth.Pitch.new(48), velocity: 96, articulation: .Tremolo }
         ])
         assert choices.missing.len() == 1 && choices.missing[0] is .Staccato
         assert choices.maps.len() == 2
